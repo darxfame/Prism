@@ -1,38 +1,28 @@
 # Публикация Prism
 
-GitHub Actions собирает тестовый архив для Apple Silicon при изменениях в main и pull request. Подписанный выпуск создаётся по тегу vX.Y.Z после проверки сборки, подписи Developer ID, нотарификации и проверки Gatekeeper. Пока реквизиты подписи не настроены, доступны тестовые артефакты Actions.
+Prism для macOS 15 и новее выпускается с собственным сертификатом команды. Локальная сборка и GitHub Actions используют один контейнер PKCS#12. Публичный сертификат закреплён в `Tools/PrismSigning.pem`. Подпись сохраняет идентификатор `local.readwrite.markdown` и привязывает его к этому сертификату. Храните резервную копию контейнера и пароля отдельно от репозитория.
 
-## Идентичность приложения
+## Локальная сборка
 
-Имя приложения Prism. Идентификатор local.readwrite.markdown сохранён от Read & Write, чтобы обновления использовали те же настройки и системные привязки. Для публичных выпусков используйте Developer ID Application одной Apple-команды. Сохраните исходный идентификатор при выпуске новых версий. При смене сертификата проверьте требование подписи в старой и новой сборках командой codesign -dr -.
+Владельцу ключа доступны следующие команды.
 
-## Локальный подписанный выпуск
+```sh
+make release VERSION=0.2.1
+cd .build/release-arm64
+shasum -a 256 -c Prism-macOS-arm64.zip.sha256
+```
 
-Установите Xcode и Temurin JDK 21 для архитектуры сборки. Импортируйте Developer ID Application в Keychain и настройте профиль через xcrun notarytool store-credentials. Затем выполните.
+Команда использует JDK 21 и скачивает закреплённую версию rcodesign с проверкой SHA-256. По умолчанию контейнер и файл с паролем читаются из `~/Library/Application Support/Prism Signing/`. Для другого расположения укажите `PRISM_SIGN_P12_FILE` и `PRISM_SIGN_PASSWORD_FILE`. После сборки скрипт проверяет идентичность подписи, запускает проверки Prism и создаёт ZIP с контрольной суммой.
 
-    export PRISM_SIGN_IDENTITY='Developer ID Application: имя разработчика (идентификатор команды)'
-    export PRISM_NOTARY_PROFILE='prism'
-    make release VERSION=0.1.0
-
-Скрипт подпишет приложение и встроенный Java, проверит рендеринг PlantUML, дождётся нотарификации и сохранит ZIP в .build/release-arm64/. Имя файла для Release — Prism-macOS-arm64.zip.
+Для установки извлеките `Prism.app` и замените экземпляр в «Программах». После перехода с тестовой ad hoc сборки macOS может запросить разрешения повторно. При первом запуске скачанного архива macOS может потребовать отдельного подтверждения в «Конфиденциальность и безопасность». Сборки `make build` и тестовые артефакты GitHub Actions используют ad hoc подпись.
 
 ## Выпуск из GitHub Actions
 
-Добавьте репозиторию следующие секреты в **Settings → Secrets and variables → Actions**.
+В **Settings → Secrets and variables → Actions** используются два секрета.
 
 | Секрет | Содержимое |
 | --- | --- |
-| PRISM_SIGN_IDENTITY | Точное имя Developer ID Application |
-| PRISM_SIGN_P12 | Base64 экспортированного сертификата с приватным ключом |
-| PRISM_SIGN_P12_PASSWORD | Пароль PKCS#12 |
-| PRISM_NOTARY_P8 | Base64 ключа App Store Connect для нотарификации |
-| PRISM_NOTARY_KEY_ID | Идентификатор ключа |
-| PRISM_NOTARY_ISSUER | Идентификатор издателя ключа |
+| `PRISM_SIGN_P12` | Контейнер PKCS#12, в Base64 |
+| `PRISM_SIGN_P12_PASSWORD` | Пароль контейнера |
 
-Создайте и отправьте тег формата `vX.Y.Z`. Для уже существующего тега откройте **Actions → Release macOS → Run workflow** и укажите тег. Workflow подписывает и нотарифицирует приложение, проверяет Gatekeeper и публикует ZIP. Если у тега уже есть черновик релиза, workflow добавляет архив в него и публикует черновик. Приватные ключи загружаются только во временный Keychain раннера.
-
-Для локальной установки используйте архив из GitHub или результат `make release` с тем же Developer ID Application. Сборка `make build` использует ad hoc подпись для разработки. Переход с неё на Developer ID может потребовать заново подтвердить доступы macOS.
-
-В приложении **Prism → Проверить обновления…** открывает страницу нового стабильного выпуска для текущей архитектуры. Пользователь загружает архив и заменяет приложение.
-
-[Developer ID и нотарификация у Apple](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+Отправьте тег формата `vX.Y.Z`. Для уже существующего тега на коммите с этим workflow откройте **Actions → Release macOS → Run workflow** и укажите тег. Workflow публикует ZIP и его SHA-256. Приложение использует GitHub Releases для проверки доступности новой версии.
