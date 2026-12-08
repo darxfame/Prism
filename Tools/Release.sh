@@ -41,6 +41,7 @@ tar -xf "$signer_cache" -C "$stage" --strip-components=1 "$signer_asset/rcodesig
 make check BUILD_DIR="$build_dir/unsigned" ARCH="$arch"
 app="$stage/Prism.app"
 ditto "$build_dir/unsigned/Prism.app" "$app"
+cp Tools/PrismSigning.pem "$app/Contents/Resources/PrismSigning.pem"
 plist="$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${PRISM_BUILD_NUMBER:-1}" "$plist"
@@ -69,6 +70,11 @@ codesign -dr - "$app" 2>&1 | grep -Fx "designated => $requirement"
 
 ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/${archive##*/}"
 unzip -tq "$stage/${archive##*/}"
+/usr/bin/openssl pkcs12 -in "$p12" -passin "file:$password" -nocerts -nodes \
+    | /usr/bin/openssl dgst -sha256 -sign /dev/stdin -out "$stage/${archive##*/}.sig" "$stage/${archive##*/}"
+/usr/bin/openssl x509 -in Tools/PrismSigning.pem -pubkey -noout > "$stage/public-key.pem"
+/usr/bin/openssl dgst -sha256 -verify "$stage/public-key.pem" -signature "$stage/${archive##*/}.sig" "$stage/${archive##*/}"
 (cd "$stage" && shasum -a 256 "${archive##*/}" > "${archive##*/}.sha256")
 mv "$stage/${archive##*/}" "$archive"
 mv "$stage/${archive##*/}.sha256" "$archive.sha256"
+mv "$stage/${archive##*/}.sig" "$archive.sig"

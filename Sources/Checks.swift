@@ -403,11 +403,11 @@ func runChecks() throws {
         throw CheckError.failed("Find and replace must preserve UTF-16 offsets, support capture groups and handle empty matches")
     }
     let update = try JSONDecoder().decode(ProjectLinks.Release.self, from: Data(
-        #"{"tag_name":"v0.10.0","draft":false,"prerelease":false,"assets":[{"name":"Prism-macOS-arm64.zip"},{"name":"Prism-macOS-x86_64.zip"}]}"#.utf8
+        #"{"tag_name":"v0.10.0","draft":false,"prerelease":false,"assets":[{"name":"Prism-macOS-arm64.zip"},{"name":"Prism-macOS-x86_64.zip"},{"name":"Prism-macOS-arm64.zip.sig"},{"name":"Prism-macOS-x86_64.zip.sig"}]}"#.utf8
     ))
-    guard ProjectLinks.availableRelease(update, installed: "0.9.9"),
+    guard update.isSignedUpdate, ProjectLinks.availableRelease(update, installed: "0.9.9"),
           !ProjectLinks.availableRelease(update, installed: "0.10.1"),
-          update.page.absoluteString == "https://github.com/darxfame/read.md-notepad/releases/tag/v0.10.0" else {
+          update.page.absoluteString == "https://github.com/darxfame/Prism/releases/tag/v0.10.0" else {
         throw CheckError.failed("Update checks must compare numeric versions and open the project release URL")
     }
     let sql = SQLWorkbench.run("CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (42); SELECT id FROM sample;")

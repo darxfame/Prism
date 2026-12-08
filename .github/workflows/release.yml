@@ -51,12 +51,12 @@ jobs:
           archive=.build/release-arm64/Prism-macOS-arm64.zip
           existing="$(gh release view "$PRISM_RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)"
           if [[ "$existing" == true ]]; then
-            gh release upload "$PRISM_RELEASE_TAG" "$archive" "$archive.sha256" --clobber
+            gh release upload "$PRISM_RELEASE_TAG" "$archive" "$archive.sha256" "$archive.sig" --clobber
             gh release edit "$PRISM_RELEASE_TAG" --draft=false
           elif [[ "$existing" == false ]]; then
             echo "Release already published."
           else
-            gh release create "$PRISM_RELEASE_TAG" "$archive" "$archive.sha256" --verify-tag --generate-notes \
+            gh release create "$PRISM_RELEASE_TAG" "$archive" "$archive.sha256" "$archive.sig" --verify-tag --generate-notes \
                 --title "Prism $PRISM_RELEASE_TAG" \
                 --notes 'Сборка подписана собственным сертификатом Prism. При первом запуске скачанной сборки macOS может запросить подтверждение в «Конфиденциальность и безопасность».'
           fi
