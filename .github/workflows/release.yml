@@ -23,29 +23,29 @@ jobs:
       - name: Sign, notarize and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          MARKFERN_SIGN_IDENTITY: ${{ secrets.MARKFERN_SIGN_IDENTITY }}
-          MARKFERN_SIGN_P12: ${{ secrets.MARKFERN_SIGN_P12 }}
-          MARKFERN_SIGN_P12_PASSWORD: ${{ secrets.MARKFERN_SIGN_P12_PASSWORD }}
-          MARKFERN_NOTARY_P8: ${{ secrets.MARKFERN_NOTARY_P8 }}
-          MARKFERN_NOTARY_KEY_ID: ${{ secrets.MARKFERN_NOTARY_KEY_ID }}
-          MARKFERN_NOTARY_ISSUER: ${{ secrets.MARKFERN_NOTARY_ISSUER }}
-          MARKFERN_BUILD_NUMBER: ${{ github.run_number }}
+          PRISM_SIGN_IDENTITY: ${{ secrets.PRISM_SIGN_IDENTITY }}
+          PRISM_SIGN_P12: ${{ secrets.PRISM_SIGN_P12 }}
+          PRISM_SIGN_P12_PASSWORD: ${{ secrets.PRISM_SIGN_P12_PASSWORD }}
+          PRISM_NOTARY_P8: ${{ secrets.PRISM_NOTARY_P8 }}
+          PRISM_NOTARY_KEY_ID: ${{ secrets.PRISM_NOTARY_KEY_ID }}
+          PRISM_NOTARY_ISSUER: ${{ secrets.PRISM_NOTARY_ISSUER }}
+          PRISM_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          : "${MARKFERN_SIGN_P12:?Configure the signing certificate secret}"
-          : "${MARKFERN_NOTARY_P8:?Configure the notary key secret}"
+          : "${PRISM_SIGN_P12:?Configure the signing certificate secret}"
+          : "${PRISM_NOTARY_P8:?Configure the notary key secret}"
           umask 077
-          signing_dir="$(mktemp -d "$RUNNER_TEMP/markfern.XXXXXX")"
-          export MARKFERN_SIGN_KEYCHAIN="$signing_dir/release.keychain-db"
-          export MARKFERN_NOTARY_KEY="$signing_dir/notary.p8"
-          trap 'security delete-keychain "$MARKFERN_SIGN_KEYCHAIN"; rm -rf "$signing_dir"' EXIT
+          signing_dir="$(mktemp -d "$RUNNER_TEMP/prism.XXXXXX")"
+          export PRISM_SIGN_KEYCHAIN="$signing_dir/release.keychain-db"
+          export PRISM_NOTARY_KEY="$signing_dir/notary.p8"
+          trap 'security delete-keychain "$PRISM_SIGN_KEYCHAIN"; rm -rf "$signing_dir"' EXIT
           keychain_password="$(openssl rand -hex 32)"
-          security create-keychain -p "$keychain_password" "$MARKFERN_SIGN_KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$MARKFERN_SIGN_KEYCHAIN"
-          security unlock-keychain -p "$keychain_password" "$MARKFERN_SIGN_KEYCHAIN"
-          printf '%s' "$MARKFERN_SIGN_P12" | /usr/bin/base64 -D > "$signing_dir/certificate.p12"
-          printf '%s' "$MARKFERN_NOTARY_P8" | /usr/bin/base64 -D > "$MARKFERN_NOTARY_KEY"
-          security import "$signing_dir/certificate.p12" -k "$MARKFERN_SIGN_KEYCHAIN" -P "$MARKFERN_SIGN_P12_PASSWORD" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$MARKFERN_SIGN_KEYCHAIN"
+          security create-keychain -p "$keychain_password" "$PRISM_SIGN_KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$PRISM_SIGN_KEYCHAIN"
+          security unlock-keychain -p "$keychain_password" "$PRISM_SIGN_KEYCHAIN"
+          printf '%s' "$PRISM_SIGN_P12" | /usr/bin/base64 -D > "$signing_dir/certificate.p12"
+          printf '%s' "$PRISM_NOTARY_P8" | /usr/bin/base64 -D > "$PRISM_NOTARY_KEY"
+          security import "$signing_dir/certificate.p12" -k "$PRISM_SIGN_KEYCHAIN" -P "$PRISM_SIGN_P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$PRISM_SIGN_KEYCHAIN"
           make release VERSION="$GITHUB_REF_NAME"
-          gh release create "$GITHUB_REF_NAME" .build/release-arm64/Markfern-macOS-arm64.zip --verify-tag --generate-notes --title "Markfern $GITHUB_REF_NAME"
+          gh release create "$GITHUB_REF_NAME" .build/release-arm64/Prism-macOS-arm64.zip --verify-tag --generate-notes --title "Prism $GITHUB_REF_NAME"

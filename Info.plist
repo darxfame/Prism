@@ -7,9 +7,9 @@
     <key>CFBundleIdentifier</key>
     <string>local.readwrite.markdown</string>
     <key>CFBundleName</key>
-    <string>Markfern</string>
+    <string>Prism</string>
     <key>CFBundleDisplayName</key>
-    <string>Markfern</string>
+    <string>Prism</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>

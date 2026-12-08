@@ -270,7 +270,7 @@ func runEditorToolsCheck() throws {
 
 func runChecks() throws {
     let update = try JSONDecoder().decode(ProjectLinks.Release.self, from: Data(
-        #"{"tag_name":"v0.10.0","draft":false,"prerelease":false,"assets":[{"name":"Markfern-macOS-arm64.zip"},{"name":"Markfern-macOS-x86_64.zip"}]}"#.utf8
+        #"{"tag_name":"v0.10.0","draft":false,"prerelease":false,"assets":[{"name":"Prism-macOS-arm64.zip"},{"name":"Prism-macOS-x86_64.zip"}]}"#.utf8
     ))
     guard ProjectLinks.availableRelease(update, installed: "0.9.9"),
           !ProjectLinks.availableRelease(update, installed: "0.10.1"),

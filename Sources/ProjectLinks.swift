@@ -36,9 +36,9 @@ enum ProjectLinks {
         guard !release.draft, !release.prerelease,
               let current = Version(installed), let remote = Version(release.tag_name), current < remote else { return false }
         #if arch(arm64)
-        let asset = "Markfern-macOS-arm64.zip"
+        let asset = "Prism-macOS-arm64.zip"
         #else
-        let asset = "Markfern-macOS-x86_64.zip"
+        let asset = "Prism-macOS-x86_64.zip"
         #endif
         return release.assets.contains { $0.name == asset }
     }
@@ -46,7 +46,7 @@ enum ProjectLinks {
     static func latestRelease() async throws -> Release? {
         var request = URLRequest(url: latestAPI, timeoutInterval: 12)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("Markfern", forHTTPHeaderField: "User-Agent")
+        request.setValue("Prism", forHTTPHeaderField: "User-Agent")
         let (data, reply) = try await URLSession.shared.data(for: request)
         guard let response = reply as? HTTPURLResponse, response.url?.scheme == "https",
               response.url?.host == "api.github.com" else { throw URLError(.badServerResponse) }

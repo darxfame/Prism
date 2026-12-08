@@ -54,13 +54,13 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             return menuItem
         }
 
-        addMenu("Markfern", [
-            item("О программе Markfern", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+        addMenu("Prism", [
+            item("О программе Prism", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
             command("Открыть проект на GitHub", #selector(openProject), ""),
             command("Проверить обновления…", #selector(checkForUpdates), ""),
             command("Настройки…", #selector(openSettings), ","),
             .separator(),
-            command("Завершить Markfern", #selector(quitApplication(_:)), "q")
+            command("Завершить Prism", #selector(quitApplication(_:)), "q")
         ])
         let new = item("Новый документ", #selector(NSDocumentController.newDocument(_:)), "n")
         let open = item("Открыть…", #selector(NSDocumentController.openDocument(_:)), "o")

@@ -22,7 +22,7 @@ jobs:
       - run: make check archive
       - uses: actions/upload-artifact@v4
         with:
-          name: Markfern-macOS-arm64-test
-          path: .build/Markfern-macOS-arm64.zip
+          name: Prism-macOS-arm64-test
+          path: .build/Prism-macOS-arm64.zip
           include-hidden-files: true
           if-no-files-found: error
