@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src rw-image: data:">
+  <title>Предпросмотр Markdown</title>
+  <link rel="stylesheet" href="Vendor/KaTeX/katex.min.css">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --background: #ebf1e8;
+      --end: #f6f7f0;
+      --text: #26342d;
+      --muted: #4b6657;
+      --edge: #6a857155;
+      --code: #dce8df;
+      --link: #205b40;
+      --marker: #aa4814;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --background: #293730;
+        --end: #161d19;
+        --text: #e4ebe5;
+        --muted: #b0c1b6;
+        --edge: #aac3af44;
+        --code: #11191280;
+        --link: #a7d8bc;
+        --marker: #ff9555;
+      }
+    }
+    html {
+      background: linear-gradient(118deg, var(--background), var(--end) 85%) fixed;
+      color: var(--text);
+      overflow-anchor: none;
+    }
+    body { margin: 0; font: 16px/1.65 -apple-system, system-ui, sans-serif; }
+    main {
+      --automatic-margin: max(24px, calc((100% - 760px) / 2));
+      margin-left: var(--reading-left, var(--automatic-margin));
+      margin-right: var(--reading-right, var(--automatic-margin));
+      padding: 28px 0 40px;
+      text-align: var(--reading-alignment, left);
+      box-sizing: border-box;
+      overflow-wrap: anywhere;
+    }
+    main > :first-child { margin-top: 0; }
+    h1, h2, h3, h4 { line-height: 1.24; margin: 1.4em 0 .45em; }
+    p, ul, ol, blockquote, pre, table { margin: 0 0 .95em; }
+    a { color: var(--link); text-underline-offset: .15em; }
+    blockquote { margin-left: 0; padding-left: 1em; border-left: 3px solid var(--edge); color: var(--muted); }
+    pre, code { font: .9em/1.55 ui-monospace, Menlo, monospace; background: var(--code); border-radius: 5px; }
+    code { padding: .12em .25em; }
+    pre { max-width: 100%; padding: 14px; overflow: auto; text-align: start; }
+    pre code { background: none; padding: 0; }
+    table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; }
+    th, td { padding: .3em .65em; border: 1px solid var(--edge); text-align: start; }
+    img { max-width: 100%; height: auto; }
+    main { scrollbar-width: thin; }
+    .diagram { overflow: auto; margin: 0 0 .95em; }
+    .diagram img { display: block; margin-inline: auto; }
+    .diagram-error { color: var(--muted); font-size: .9em; margin-bottom: .35em; }
+    .katex-display { overflow-x: auto; overflow-y: hidden; padding: .25em 0; }
+    .task-list-item { list-style: none; }
+    .task-list-item input { margin-inline: -1.2em .45em; accent-color: var(--link); }
+    .hljs-keyword, .hljs-selector-tag, .hljs-literal { color: var(--marker); }
+    .hljs-string, .hljs-attr, .hljs-regexp { color: var(--link); }
+    .hljs-comment, .hljs-quote { color: var(--muted); font-style: italic; }
+    .hljs-title, .hljs-number { color: var(--link); font-weight: 600; }
+    #cursor {
+      pointer-events: none;
+      position: absolute;
+      width: 2px;
+      transform: translateY(-50%);
+      border-radius: 1px;
+      background: var(--marker);
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--marker) 30%, transparent);
+    }
+    #cursor[data-block] { width: 3px; border-radius: 2px; }
+  </style>
+  <script defer src="Vendor/markdown-it.min.js"></script>
+  <script defer src="Vendor/markdown-it-footnote.min.js"></script>
+  <script defer src="Vendor/KaTeX/katex.min.js"></script>
+  <script defer src="Vendor/highlight.min.js"></script>
+  <script defer src="Vendor/mermaid.min.js"></script>
+  <script defer src="Preview.js"></script>
+</head>
+<body>
+  <div id="leading" aria-hidden="true"></div>
+  <main id="document"></main>
+  <div id="trailing" aria-hidden="true"></div>
+  <div id="cursor" aria-hidden="true" hidden></div>
+</body>
+</html>
