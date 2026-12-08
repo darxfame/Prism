@@ -14,6 +14,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     private(set) var toolbarPinned = UserDefaults.standard.bool(forKey: "ToolbarPinned")
     private let editingUndo = UndoManager()
     let search = NSSearchField()
+    private var findReplacePanel: FindReplacePanel?
     private var swapButton: NSButton?
     private var editorOnRight = UserDefaults.standard.bool(forKey: "EditorOnRight")
     private var historyWindow: HistoryWindow?
@@ -172,13 +173,30 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         source.contentView.postsBoundsChangedNotifications = true
     }
 
-    func reloadDocument() {
+    var hasFileOnDisk: Bool { document?.fileURL != nil }
+
+    @objc func reloadFile() { document?.requestDiskReload() }
+
+    func reloadDocument(preservingSelection: Bool = false) {
         guard isViewLoaded else { return }
         let text = document?.text ?? ""
+        let selection = editor.selectedRange()
         updateJSONSize(text)
+        if preservingSelection { editingUndo.removeAllActions() }
         editor.string = text
         if isMarkdownDocument { lines = LineIndex(text) }
         indexBrackets(in: text)
+        if preservingSelection {
+            let sourceText = text as NSString
+            func clamped(_ offset: Int) -> Int {
+                let position = min(offset, sourceText.length)
+                guard position < sourceText.length else { return position }
+                return sourceText.rangeOfComposedCharacterSequence(at: position).location
+            }
+            let start = clamped(selection.location)
+            let end = selection.location == NSNotFound ? start : clamped(NSMaxRange(selection))
+            editor.setSelectedRange(NSRange(location: start, length: end - start))
+        }
         applyHighlighting()
         updateJSONTree(with: text)
         render()
@@ -736,6 +754,40 @@ extension EditorController {
     }
 
     @objc func startFind() { (view.window as? DocumentWindow)?.setSearchExpanded(true) }
+
+    func showFindReplace() {
+        guard let parent = view.window, parent.attachedSheet == nil else { return }
+        if layout == 0 { setLayout(2) }
+        let panel = FindReplacePanel(editor: editor, initialQuery: search.stringValue)
+        guard let sheet = panel.window else { return }
+        findReplacePanel = panel
+        parent.beginSheet(sheet) { [weak self] _ in
+            guard let self else { return }
+            self.findReplacePanel = nil
+            parent.makeFirstResponder(self.editor)
+        }
+    }
+
+    func revealSearchMatch(_ range: NSRange) {
+        if layout == 0 { setLayout(2) }
+        view.window?.makeFirstResponder(editor)
+        editor.setSelectedRange(range)
+        editor.scrollRangeToVisible(range)
+        scheduleAlignment()
+    }
+
+    func applyWorkspaceReplacement(_ text: String) -> Bool {
+        let caret = editor.selectedRange().location
+        let range = NSRange(location: 0, length: editor.string.utf16.count)
+        editor.breakUndoCoalescing()
+        editor.insertText(text, replacementRange: range)
+        editor.breakUndoCoalescing()
+        guard editor.string.utf8.elementsEqual(text.utf8) else { return false }
+        let sourceText = text as NSString
+        let position = caret < sourceText.length ? sourceText.rangeOfComposedCharacterSequence(at: caret).location : sourceText.length
+        editor.setSelectedRange(NSRange(location: position, length: 0))
+        return true
+    }
 
     func controlTextDidEndEditing(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in

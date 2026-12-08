@@ -3,6 +3,12 @@ name: Release macOS
 on:
   push:
     tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -15,6 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -30,8 +37,10 @@ jobs:
           PRISM_NOTARY_KEY_ID: ${{ secrets.PRISM_NOTARY_KEY_ID }}
           PRISM_NOTARY_ISSUER: ${{ secrets.PRISM_NOTARY_ISSUER }}
           PRISM_BUILD_NUMBER: ${{ github.run_number }}
+          PRISM_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
+          [[ "$PRISM_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           : "${PRISM_SIGN_P12:?Configure the signing certificate secret}"
           : "${PRISM_NOTARY_P8:?Configure the notary key secret}"
           umask 077
@@ -47,5 +56,11 @@ jobs:
           printf '%s' "$PRISM_NOTARY_P8" | /usr/bin/base64 -D > "$PRISM_NOTARY_KEY"
           security import "$signing_dir/certificate.p12" -k "$PRISM_SIGN_KEYCHAIN" -P "$PRISM_SIGN_P12_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$PRISM_SIGN_KEYCHAIN"
-          make release VERSION="$GITHUB_REF_NAME"
-          gh release create "$GITHUB_REF_NAME" .build/release-arm64/Prism-macOS-arm64.zip --verify-tag --generate-notes --title "Prism $GITHUB_REF_NAME"
+          make release VERSION="$PRISM_RELEASE_TAG"
+          archive=.build/release-arm64/Prism-macOS-arm64.zip
+          if [[ "$(gh release view "$PRISM_RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)" == true ]]; then
+            gh release upload "$PRISM_RELEASE_TAG" "$archive" --clobber
+            gh release edit "$PRISM_RELEASE_TAG" --draft=false
+          else
+            gh release create "$PRISM_RELEASE_TAG" "$archive" --verify-tag --generate-notes --title "Prism $PRISM_RELEASE_TAG"
+          fi

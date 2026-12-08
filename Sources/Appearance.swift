@@ -1,5 +1,60 @@
 import AppKit
 
+extension NSWindow {
+    func installWindowActions() {
+        let button = NSButton(image: NSImage(systemSymbolName: "macwindow", accessibilityDescription: "Управление окном") ?? NSImage(),
+                              target: self, action: #selector(showWindowActions(_:)))
+        button.bezelStyle = .rounded
+        button.showsBorderOnlyWhileMouseInside = true
+        button.toolTip = "Управление окном"
+        button.setAccessibilityLabel("Управление окном")
+        button.setAccessibilityRole(.popUpButton)
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.layoutAttribute = .right
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 40, height: 26))
+        button.frame = NSRect(x: 3, y: 1, width: 30, height: 24)
+        container.addSubview(button)
+        accessory.view = container
+        addTitlebarAccessoryViewController(accessory)
+    }
+
+    @objc private func showWindowActions(_ sender: NSButton) {
+        windowActionsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: -3), in: sender)
+    }
+
+    func windowActionsMenu() -> NSMenu {
+        let menu = NSMenu(title: "Управление окном")
+        let closeTitle = self is DocumentWindow ? "Завершить Prism" : "Закрыть окно"
+        for (title, action) in [
+            ("Свернуть", #selector(miniaturize(_:))),
+            ("Развернуть или восстановить", #selector(toggleWorkspaceZoom(_:))),
+            (styleMask.contains(.fullScreen) ? "Выйти из полноэкранного режима" : "На весь экран", #selector(toggleFullScreen(_:))),
+            (closeTitle, #selector(closeFromWindowActions(_:)))
+        ] {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+            if action == #selector(toggleFullScreen(_:)) { menu.addItem(.separator()) }
+        }
+        return menu
+    }
+
+    @objc func toggleWorkspaceZoom(_ sender: Any?) {
+        if let document = self as? DocumentWindow {
+            document.toggleWorkAreaSize()
+        } else {
+            zoom(sender)
+        }
+    }
+
+    @objc private func closeFromWindowActions(_ sender: Any?) {
+        if self is DocumentWindow, let delegate = NSApp.delegate as? ApplicationDelegate {
+            delegate.quitApplication(self)
+        } else {
+            close()
+        }
+    }
+}
+
 final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     private var frameBeforeZoom: NSRect?
     private static let appearance = NSToolbarItem.Identifier("ReadWrite.Appearance")
@@ -8,6 +63,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     private static let search = NSToolbarItem.Identifier("ReadWrite.Search")
     private static let rulers = NSToolbarItem.Identifier("ReadWrite.Rulers")
     private static let history = NSToolbarItem.Identifier("ReadWrite.History")
+    private static let reload = NSToolbarItem.Identifier("ReadWrite.Reload")
     private static let sqlHighlighting = NSToolbarItem.Identifier("ReadWrite.SQLHighlighting")
     private static let sqlCompletion = NSToolbarItem.Identifier("ReadWrite.SQLCompletion")
     private static let sqlTrial = NSToolbarItem.Identifier("ReadWrite.SQLTrial")
@@ -34,6 +90,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         self.toolbar = toolbar
         toolbarStyle = .unifiedCompact
         installOutlineButton()
+        installWindowActions()
     }
 
     static func draggedFiles(_ info: NSDraggingInfo) -> [URL] {
@@ -106,16 +163,18 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         ruler?.showsBorderOnlyWhileMouseInside = !rulersOpen
         let sql = toolbar?.items.first(where: { $0.itemIdentifier == Self.sqlHighlighting })?.view as? NSButton
         sql?.state = editor?.syntaxHighlightingEnabled == true ? .on : .off
+        let reload = toolbar?.items.first(where: { $0.itemIdentifier == Self.reload })?.view as? NSButton
+        reload?.isEnabled = editor?.hasFileOnDisk == true
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         [.flexibleSpace, Self.layout, Self.find, Self.search, Self.rulers, Self.history, Self.shortcuts, Self.appearance,
-         Self.sqlHighlighting, Self.sqlCompletion, Self.sqlTrial]
+         Self.reload, Self.sqlHighlighting, Self.sqlCompletion, Self.sqlTrial]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         let sql = editor?.isSQLDocument == true ? [Self.sqlCompletion, Self.sqlTrial, Self.sqlHighlighting] : []
-        return [.flexibleSpace] + (commandsVisible ? commandItems : []) + sql + [Self.history, Self.appearance]
+        return [.flexibleSpace] + (commandsVisible ? commandItems : []) + sql + [Self.reload, Self.history, Self.appearance]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
@@ -163,6 +222,12 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             item.action = #selector(EditorController.runSQLTrial)
             item.visibilityPriority = .high
             symbol = "play.circle"
+        case Self.reload:
+            item.label = "Обновить с диска"
+            item.toolTip = "Обновить с диска (⌘⌥R)"
+            item.target = editor
+            item.action = #selector(EditorController.reloadFile)
+            symbol = "arrow.clockwise"
         case Self.history:
             item.label = "История"
             item.toolTip = "История версий (⌘⇧H)"
@@ -208,6 +273,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         guard let target = item.target, let action = item.action else { return item }
         let button = titleBarButton(item.label, symbol: symbol, help: item.toolTip ?? item.label,
                                     target: target, action: action)
+        if identifier == Self.reload { button.isEnabled = editor?.hasFileOnDisk == true }
         if identifier == Self.rulers {
             button.setButtonType(.pushOnPushOff)
             button.state = editor?.showsRulers == true ? .on : .off
@@ -282,23 +348,28 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .mouseMoved { updateToolbarHover(at: event.locationInWindow) }
         if event.type == .leftMouseDown, event.clickCount == 2, isTitleBar(event.locationInWindow),
-           !styleMask.contains(.fullScreen), let visibleFrame = screen?.visibleFrame {
-            if let previous = frameBeforeZoom {
-                frameBeforeZoom = nil
-                setFrame(previous, display: true, animate: true)
-            } else {
-                frameBeforeZoom = frame
-                setFrame(visibleFrame, display: true, animate: true)
-            }
+           !styleMask.contains(.fullScreen) {
+            toggleWorkAreaSize()
             return
         }
         super.sendEvent(event)
     }
 
+    func toggleWorkAreaSize() {
+        guard !styleMask.contains(.fullScreen), let visibleFrame = screen?.visibleFrame else { return }
+        if let previous = frameBeforeZoom {
+            frameBeforeZoom = nil
+            setFrame(previous, display: true, animate: true)
+        } else {
+            frameBeforeZoom = frame
+            setFrame(visibleFrame, display: true, animate: true)
+        }
+    }
+
     private func isTitleBar(_ point: NSPoint) -> Bool {
-        guard let close = standardWindowButton(.closeButton) else { return false }
-        let closeRect = close.convert(close.bounds, to: nil)
-        guard point.y >= closeRect.minY - 5, point.y <= frame.height else { return false }
+        let close = standardWindowButton(.closeButton)
+        let bottom = close.map { $0.convert($0.bounds, to: nil).minY - 5 } ?? contentLayoutRect.maxY
+        guard point.y >= bottom, point.y <= frame.height else { return false }
         let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
         let chrome = buttons.compactMap(standardWindowButton)
             + titlebarAccessoryViewControllers.map(\.view)

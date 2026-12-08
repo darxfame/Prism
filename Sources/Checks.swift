@@ -43,6 +43,115 @@ func runEditorToolsCheck() throws {
         (view as? T).map { [$0] } ?? view.subviews.flatMap { views(type, in: $0) }
     }
 
+    func checkDiskReload() throws {
+        let document = try open("Reload.txt", "Original")
+        guard let url = document.fileURL,
+              let controller = document.windowControllers.first?.window?.contentViewController,
+              let editor = views(DocumentEditor.self, in: controller.view).first else {
+            finish("Could not open a native text editor for the disk reload check")
+        }
+        try "Updated".write(to: url, atomically: true, encoding: .utf8)
+        document.checkForDiskChanges()
+        guard editor.string == "Updated", !document.isDocumentEdited else {
+            finish("The native editor did not show the external replacement")
+        }
+        try "Updated".write(to: url, atomically: true, encoding: .utf8)
+        document.checkForDiskChanges()
+        editor.insertText("!", replacementRange: NSRange(location: 7, length: 0))
+        document.autosave(withImplicitCancellability: false) { error in
+            guard error == nil, (try? String(contentsOf: url, encoding: .utf8)) == "Updated!" else {
+                finish("Autosave after reload failed: \(String(describing: error))")
+            }
+            document.close()
+            do { try checkFindReplace() } catch { finish(error.localizedDescription) }
+        }
+    }
+
+    func checkFindReplace() throws {
+        let document = try open("FindReplace.txt", "Updated!")
+        guard let parent = document.windowControllers.first?.window,
+              let controller = parent.contentViewController as? EditorController,
+              let editor = views(DocumentEditor.self, in: controller.view).first else {
+            finish("Missing editor window for find and replace")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) {
+            controller.showFindReplace()
+            guard let sheet = parent.attachedSheet, let content = sheet.contentView,
+                  let find = views(NSTextField.self, in: content).first(where: { $0.accessibilityLabel() == "Найти" }),
+                  let replace = views(NSTextField.self, in: content).first(where: { $0.accessibilityLabel() == "Заменить на" }),
+                  let regex = views(NSButton.self, in: content).first(where: { $0.title == "Регулярное выражение" }),
+                  let all = views(NSButton.self, in: content).first(where: { $0.title == "Заменить всё" }) else {
+                finish("Missing find and replace controls")
+            }
+            find.stringValue = "(Updated)!"
+            replace.stringValue = "$1?"
+            regex.state = .on
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+                all.performClick(nil)
+                guard editor.string == "Updated?", document.text == "Updated?" else {
+                    finish("Replacing all must update the editor and document")
+                }
+                parent.endSheet(sheet)
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+                    editor.undoManager?.undo()
+                    guard editor.string == "Updated!", document.text == "Updated!" else {
+                        finish("One undo must restore the source before mass replacement (got \(editor.string))")
+                    }
+                    do { try checkWorkspaceSearch() } catch { finish(error.localizedDescription) }
+                }
+            }
+        }
+    }
+
+    func checkWorkspaceSearch() throws {
+        let first = try open("Workspace-First.md", "workspace-check-11")
+        let second = try open("Workspace-Second.md", "workspace-check-12")
+        _ = try open("Workspace-Skipped.txt", "workspace-check-13")
+        first.replaceText(with: "workspace-check-14")
+        let panel = WorkspaceSearchWindow(initialQuery: "workspace-check-")
+        panel.showWindow(nil)
+        guard let window = panel.window, let content = window.contentView,
+              let filter = views(NSTextField.self, in: content).first(where: {
+                  $0.accessibilityLabel() == "Расширения, например md, txt, json"
+              }),
+              let replacement = views(NSTextField.self, in: content).first(where: { $0.accessibilityLabel() == "Заменить на" }),
+              let preview = views(NSButton.self, in: content).first(where: { $0.title == "Предпросмотр замены" }),
+              let apply = views(NSButton.self, in: content).first(where: { $0.title == "Применить замены…" }),
+              let list = views(NSTableView.self, in: content).first else {
+            finish("Missing workspace search controls")
+        }
+        filter.stringValue = ".md"
+        replacement.stringValue = "preview-check-"
+        preview.performClick(nil)
+        func checkPreview(_ remaining: Int) {
+            guard apply.isEnabled else {
+                guard remaining > 0 else { finish("Workspace replacement preview did not become available") }
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { checkPreview(remaining - 1) }
+                return
+            }
+            guard list.numberOfRows == 2,
+                  views(NSTextView.self, in: content).contains(where: { $0.string.hasPrefix("preview-check-") }),
+                  first.text == "workspace-check-14", second.text == "workspace-check-12" else {
+                finish("Workspace replacement must show the filtered results without changing the open buffers")
+            }
+            apply.performClick(nil)
+            guard let confirmation = window.attachedSheet?.contentView,
+                  let button = views(NSButton.self, in: confirmation).first(where: { $0.title == "Применить" }) else {
+                finish("Replacing across files must require confirmation")
+            }
+            button.performClick(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400)) {
+                withExtendedLifetime(panel) {
+                    guard first.text == "preview-check-14", second.text == "preview-check-12" else {
+                        finish("Workspace replacement must preserve and update the live tab buffers")
+                    }
+                    finish()
+                }
+            }
+        }
+        checkPreview(30)
+    }
+
     func checkJSONTools() throws {
         let input = #"{"jsonrpc":"2.0","id":9007199254740993123,"params":[1,2],"method":"demo.echo"}"#
         let rpc = try open("Request.jsonrpc", input)
@@ -89,8 +198,10 @@ func runEditorToolsCheck() throws {
             }
             controller.view.layoutSubtreeIfNeeded()
             let width = pane.frame.width
-            split.setPosition(width + 45, ofDividerAt: 0)
-            guard pane.frame.width > width + 15 else { finish("The JSON split divider must resize the tree") }
+            let remaining = split.bounds.width - split.dividerThickness - width
+            let target = remaining > 170 ? width + 45 : width - 45
+            split.setPosition(target, ofDividerAt: 0)
+            guard abs(pane.frame.width - width) > 15 else { finish("The JSON split divider must resize the tree") }
             let key = (input as NSString).range(of: "\"method\"")
             editor.setSelectedRange(NSRange(location: key.location + 3, length: 0))
             guard outline.selectedRow == 4 else {
@@ -184,13 +295,19 @@ func runEditorToolsCheck() throws {
             finish("The SQL editor must offer SQL keyword completions")
         }
         controller.runSQLTrial()
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) {
-            guard let sheet = parent.attachedSheet, sheet.title == "Пробный запуск SQL", let content = sheet.contentView,
-                  views(NSTextView.self, in: content).contains(where: { $0.string.contains("trial-ok") }) else {
-                finish("Trial execution must display the SQLite query result")
+        func checkResult(_ remaining: Int) {
+            if let sheet = parent.attachedSheet, sheet.title == "Пробный запуск SQL", let content = sheet.contentView,
+               views(NSTextView.self, in: content).contains(where: { $0.string.contains("trial-ok") }) {
+                parent.endSheet(sheet)
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) {
+                    do { try checkDiskReload() } catch { finish(error.localizedDescription) }
+                }
+                return
             }
-            finish()
+            guard remaining > 0 else { finish("Trial execution must display the SQLite query result") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { checkResult(remaining - 1) }
         }
+        checkResult(30)
     }
 
     DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(25)) { finish("Editor tools timed out") }
@@ -269,6 +386,22 @@ func runEditorToolsCheck() throws {
 }
 
 func runChecks() throws {
+    let search = try DocumentSearch(#"id=(\d+)"#, regex: true, caseSensitive: false)
+    let input = "🌿 ID=12 id=34"
+    let firstMatch = NSRange(location: 3, length: 5)
+    let secondMatch = NSRange(location: 9, length: 5)
+    let (replaced, count) = search.replaceAll(in: input, with: "item-$1")
+    let literal = try DocumentSearch("a.b", regex: false, caseSensitive: true)
+    let (literalResult, literalCount) = literal.replaceAll(in: "a.b axb A.B", with: "$1")
+    let zeroWidth = try DocumentSearch("(?=a)", regex: true, caseSensitive: true)
+    guard search.next(in: input, from: 0, skipping: nil) == firstMatch,
+          search.next(in: input, from: 14, skipping: secondMatch) == firstMatch,
+          search.replacement(in: input, at: secondMatch, with: "item-$1") == "item-34",
+          replaced == "🌿 item-12 item-34", count == 2,
+          literalResult == "$1 axb A.B", literalCount == 1,
+          zeroWidth.next(in: "aa", from: 0, skipping: NSRange(location: 0, length: 0)) == NSRange(location: 1, length: 0) else {
+        throw CheckError.failed("Find and replace must preserve UTF-16 offsets, support capture groups and handle empty matches")
+    }
     let update = try JSONDecoder().decode(ProjectLinks.Release.self, from: Data(
         #"{"tag_name":"v0.10.0","draft":false,"prerelease":false,"assets":[{"name":"Prism-macOS-arm64.zip"},{"name":"Prism-macOS-x86_64.zip"}]}"#.utf8
     ))
@@ -373,6 +506,40 @@ func runChecks() throws {
     let diagrams = project.appendingPathComponent("diagrams")
     try FileManager.default.createDirectory(at: diagrams, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: temporary) }
+    let workspaceFolder = project.resolvingSymlinksInPath().standardizedFileURL
+    let openURL = workspaceFolder.appendingPathComponent("Open.md")
+    let closedURL = workspaceFolder.appendingPathComponent("diagrams/Closed.txt")
+    let filteredURL = workspaceFolder.appendingPathComponent("Excluded.sql")
+    let staleURL = workspaceFolder.appendingPathComponent("Stale.txt")
+    try Data("id=10".utf8).write(to: openURL)
+    try Data("id=20".utf8).write(to: filteredURL)
+    try Data("id=30".utf8).write(to: staleURL)
+    let bom = Data([0xFF, 0xFE])
+    let originalBytes = bom + "id=40\r\n".data(using: .utf16LittleEndian)!
+    try originalBytes.write(to: closedURL)
+    try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: closedURL.path)
+    let tab = NSObject()
+    let openTab = WorkspaceSearch.Tab(id: ObjectIdentifier(tab), url: openURL, name: "Open.md", text: "id=50")
+    let workspace = try WorkspaceSearch(search: search, replacement: "tag-$1", tabs: [openTab], folder: workspaceFolder,
+                                        extensions: WorkspaceSearch.extensions(from: "*.MD, .txt"))
+    guard workspace.matchCount == 3, workspace.files.contains(where: {
+        $0.tabID == openTab.id && $0.updatedText() == "tag-50"
+    }), let closed = workspace.files.first(where: { $0.url == closedURL }),
+          let stale = workspace.files.first(where: { $0.url == staleURL }),
+          try Data(contentsOf: closedURL) == originalBytes else {
+        throw CheckError.failed("Folder search must preview live tab buffers and filter closed files without writing")
+    }
+    try closed.writeClosedFile(closed.updatedText())
+    let expectedBytes = bom + "tag-40\r\n".data(using: .utf16LittleEndian)!
+    let permissions = try FileManager.default.attributesOfItem(atPath: closedURL.path)[.posixPermissions] as? Int
+    guard try Data(contentsOf: closedURL) == expectedBytes, permissions == 0o640 else {
+        throw CheckError.failed("Folder replacement must preserve encoding, line endings and file permissions")
+    }
+    try Data("External edits".utf8).write(to: staleURL, options: .atomic)
+    do {
+        try stale.writeClosedFile(stale.updatedText())
+        throw CheckError.failed("Folder replacement must not apply a stale preview")
+    } catch WorkspaceSearchError.changed {}
     let markdown = project.appendingPathComponent("Read.md")
     try "Original text\n".write(to: markdown, atomically: true, encoding: .utf8)
     let formats = TextDocumentController()
@@ -417,6 +584,34 @@ func runChecks() throws {
         guard try String(contentsOf: markdown, encoding: .utf8) == "External edits\n" else {
             throw CheckError.failed("The external version must survive an autosave conflict")
         }
+    }
+    active.checkForDiskChanges()
+    guard active.text == "Local edits\n", active.isDocumentEdited else {
+        throw CheckError.failed("Automatic reload must preserve unsaved edits")
+    }
+    try active.reloadFromDisk(discardLocalEdits: true)
+    guard active.text == "External edits\n", !active.isDocumentEdited else {
+        throw CheckError.failed("Confirmed reload must restore disk contents and clear the edited flag")
+    }
+    try "External edit!\n".write(to: markdown, atomically: true, encoding: .utf8)
+    active.checkForDiskChanges()
+    guard active.text == "External edit!\n", !active.isDocumentEdited else {
+        throw CheckError.failed("Clean documents must pick up same-size atomic replacements")
+    }
+    active.replaceText(with: "Another local edit\n")
+    try active.reloadFromDisk(discardLocalEdits: true)
+    guard active.text == "External edit!\n", !active.isDocumentEdited else {
+        throw CheckError.failed("Confirmed reload must discard local edits even if the disk copy did not change")
+    }
+    try Data([0xFF]).write(to: markdown, options: .atomic)
+    active.checkForDiskChanges()
+    guard active.text == "External edit!\n" else {
+        throw CheckError.failed("An unreadable replacement must leave the last readable text open")
+    }
+    try "Recovered text\n".write(to: markdown, atomically: true, encoding: .utf8)
+    active.checkForDiskChanges()
+    guard active.text == "Recovered text\n" else {
+        throw CheckError.failed("Automatic reload must resume when the replacement becomes readable")
     }
 
     let history = VersionHistory(root: temporary.appendingPathComponent("versions"))
@@ -543,6 +738,19 @@ private final class PreviewCheck: NSObject, WKNavigationDelegate {
                 if (Math.abs(glyph.getBoundingClientRect().left - marker.getBoundingClientRect().left) > 2) {
                     throw new Error('The preview caret did not match the glyph in ' + word);
                 }
+            }
+            const tableFixture = '| Задача | Период | Подробное описание процесса |\\n| --- | --- | --- |\\n| План | 10 с | Длинное описание |';
+            updatePreview(tableFixture, true, null);
+            const table = document.querySelector('.table-scroll table');
+            const period = table.tHead.rows[0].cells[1];
+            const handle = period.querySelector('.column-resize');
+            const startWidth = period.getBoundingClientRect().width;
+            handle.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowRight'}));
+            const wider = period.getBoundingClientRect().width;
+            updatePreview(tableFixture + '\\n\\nОбновление.', true, null);
+            const restored = document.querySelector('.table-scroll th:nth-child(2)').getBoundingClientRect().width;
+            if (startWidth < 70 || wider < startWidth + 8 || Math.abs(restored - wider) > 2) {
+                throw new Error('Markdown table widths must remain readable, resize, and survive preview updates.');
             }
             updatePreview(extensions, true, null);
             await diagramQueue;
@@ -671,6 +879,15 @@ func runDocumentCheck() throws {
             guard window.toolbar?.items.contains(where: { $0.label == "История" }) == true else {
                 finish("History must remain available when hover commands are hidden")
             }
+            let reloadItem = window.toolbar?.items.first(where: { $0.label == "Обновить с диска" })
+            let reloadCommand = NSApp.mainMenu?.items.compactMap(\.submenu)
+                .first(where: { $0.title == "Файл" })?.items.first(where: { $0.title == "Обновить с диска" })
+            guard let reloadButton = reloadItem?.view as? NSButton, reloadButton.isEnabled,
+                  reloadButton.action == #selector(EditorController.reloadFile),
+                  reloadButton.imagePosition == .imageOnly, let reloadCommand,
+                  ShortcutHelp.keys(for: reloadCommand) == "⌥⌘R" else {
+                finish("The disk reload icon and shortcut must be available in a saved document")
+            }
             guard let close = window.standardWindowButton(.closeButton),
                   close.target as? ApplicationDelegate === delegate,
                   close.action == #selector(ApplicationDelegate.quitApplication(_:)),
@@ -721,6 +938,24 @@ func runDocumentCheck() throws {
                 finish("Second double-click did not restore the window size")
             }
             window.makeKeyAndOrderFront(nil)
+            let windowActions = window.titlebarAccessoryViewControllers.compactMap {
+                subview(of: NSButton.self, in: $0.view, matching: { $0.accessibilityLabel() == "Управление окном" })
+            }
+            guard windowActions.count == 1,
+                  NSApp.windowsMenu?.items.contains(where: { $0.title == "Развернуть или восстановить" }) == true,
+                  let zoom = window.windowActionsMenu().items.first(where: { $0.title == "Развернуть или восстановить" }),
+                  let action = zoom.action else {
+                finish("Missing window actions outside the native traffic lights")
+            }
+            close.isHidden = true
+            guard NSApp.sendAction(action, to: zoom.target, from: zoom),
+                  abs(window.frame.width - available.width) < 2, abs(window.frame.height - available.height) < 2 else {
+                finish("Window menu must expand the window with the close button hidden: \(window.frame), expected \(available)")
+            }
+            guard NSApp.sendAction(action, to: zoom.target, from: zoom), window.frame.equalTo(originalFrame) else {
+                finish("Window menu must restore the window with the close button hidden")
+            }
+            close.isHidden = false
             let shortcut = NSApp.mainMenu?.items.first(where: { $0.submenu?.title == "Вид" })?.submenu?.items
                 .first(where: { $0.keyEquivalent == "3" })
             guard let shortcut, let action = shortcut.action,
@@ -760,7 +995,7 @@ func runDocumentCheck() throws {
                     finish("Top hover did not reveal direct commands without moving the editor")
                 }
                 let buttons = window.toolbar?.items.compactMap { $0.view as? NSButton } ?? []
-                guard buttons.count == 5,
+                guard buttons.count == 6,
                       buttons.allSatisfy({ $0.title.isEmpty && $0.image != nil && $0.toolTip?.isEmpty == false }),
                       (0..<directModes.segmentCount).allSatisfy({
                         directModes.label(forSegment: $0)?.isEmpty != false

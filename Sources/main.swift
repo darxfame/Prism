@@ -24,8 +24,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         return NSApp.orderedWindows.lazy.compactMap { $0.contentViewController as? EditorController }.first
     }
     private var historyCleanup: Timer?
+    private var diskRefresh: Timer?
     private var themeSettings: ThemeSettings?
     private var shortcutHelp: ShortcutHelp?
+    private var workspaceSearch: WorkspaceSearchWindow?
     private weak var jsonMenuItem: NSMenuItem?
     private weak var sqlMenuItem: NSMenuItem?
     private weak var closingDocument: TextDocument?
@@ -47,10 +49,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         func item(_ title: String, _ action: Selector, _ key: String = "") -> NSMenuItem {
             NSMenuItem(title: title, action: action, keyEquivalent: key)
         }
-        func command(_ title: String, _ action: Selector, _ key: String, shift: Bool = false) -> NSMenuItem {
+        func command(_ title: String, _ action: Selector, _ key: String, shift: Bool = false,
+                     option: Bool = false) -> NSMenuItem {
             let menuItem = item(title, action, key)
             menuItem.target = self
             menuItem.keyEquivalentModifierMask = shift ? [.command, .shift] : [.command]
+            if option { menuItem.keyEquivalentModifierMask.insert(.option) }
             return menuItem
         }
 
@@ -70,6 +74,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             new, open, .separator(),
             item("Сохранить", #selector(NSDocument.save(_:)), "s"),
             item("Сохранить как…", #selector(NSDocument.saveAs(_:)), "S"),
+            command("Обновить с диска", #selector(reloadFile), "r", option: true),
             command("Сравнить открытые файлы…", #selector(compareDocuments), "d", shift: true),
             item("Закрыть вкладку", #selector(NSWindow.performClose(_:)), "w")
         ])
@@ -84,6 +89,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             command("Вставить шаблон Markdown…", #selector(templates), "m", shift: true),
             command("Проверить скобки…", #selector(checkBrackets), "b", shift: true),
             command("Найти…", #selector(findText), "f"),
+            command("Найти и заменить…", #selector(findAndReplace), "f", option: true),
+            command("Поиск и замена в файлах…", #selector(findInFiles), "f", shift: true, option: true),
             command("Следующее совпадение", #selector(nextResult), "g"),
             command("Предыдущее совпадение", #selector(previousResult), "g", shift: true)
         ])
@@ -125,8 +132,13 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             command("Найти в запросе…", #selector(findText), "")
         ])
         sqlMenuItem = menu.items.last
+        let fullScreen = item("На весь экран", #selector(NSWindow.toggleFullScreen(_:)), "f")
+        fullScreen.keyEquivalentModifierMask = [.control, .command]
         let windows = addMenu("Окно", [
-            item("Свернуть", #selector(NSWindow.performMiniaturize(_:)), "m"),
+            item("Свернуть", #selector(NSWindow.miniaturize(_:)), "m"),
+            command("Развернуть или восстановить", #selector(zoomWorkspaceWindow(_:)), ""),
+            fullScreen,
+            .separator(),
             item("Объединить окна", #selector(NSWindow.mergeAllWindows(_:))),
             item("Вкладку в новое окно", #selector(NSWindow.moveTabToNewWindow(_:)))
         ])
@@ -146,6 +158,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         historyCleanup = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { _ in
             VersionHistory.shared.purge()
         }
+        diskRefresh = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+            for case let document as TextDocument in NSDocumentController.shared.documents {
+                document.checkForDiskChanges()
+            }
+        }
+        diskRefresh?.tolerance = 0.2
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -187,7 +205,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc func quitApplication(_ sender: Any?) {
-        let window = (sender as? NSButton)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow
+        let window = (sender as? NSWindow) ?? (sender as? NSButton)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow
         let active = window?.contentViewController as? EditorController ?? editor
         active?.persistWorkspace()
         closingDocument = window?.windowController?.document as? TextDocument
@@ -200,6 +218,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(zoomWorkspaceWindow(_:)) {
+            guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return false }
+            return window.styleMask.contains(.resizable) && !window.styleMask.contains(.fullScreen) && !window.isSheet
+        }
+        if item.action == #selector(findInFiles) { return true }
+        if item.action == #selector(reloadFile) { return editor?.hasFileOnDisk == true }
         if item.action == #selector(openProject) { return true }
         if item.action == #selector(checkForUpdates) { return !checkingForUpdates }
         if let action = item.action, markdownCommands.contains(action) { return editor?.isMarkdownDocument == true }
@@ -281,6 +305,15 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func swapPanes() { editor?.swapPanes() }
     @objc private func toolbar() { editor?.toggleToolbar() }
     @objc private func findText() { editor?.startFind() }
+    @objc private func findAndReplace() { editor?.showFindReplace() }
+    @objc private func findInFiles() {
+        if workspaceSearch == nil { workspaceSearch = WorkspaceSearchWindow(initialQuery: editor?.search.stringValue ?? "") }
+        workspaceSearch?.showWindow(nil)
+        workspaceSearch?.window?.makeKeyAndOrderFront(nil)
+    }
+    @objc private func zoomWorkspaceWindow(_ sender: Any?) {
+        (NSApp.keyWindow ?? NSApp.mainWindow)?.toggleWorkspaceZoom(sender)
+    }
     @objc private func nextResult() { editor?.findNext() }
     @objc private func previousResult() { editor?.findPrevious() }
     @objc private func outline() { editor?.showOutline() }
@@ -298,6 +331,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func highlighting() { editor?.toggleHighlighting() }
     @objc private func rulers() { editor?.toggleRulers() }
     @objc private func refresh() { editor?.refreshPreview() }
+    @objc private func reloadFile() { editor?.reloadFile() }
     @objc private func zoomIn() { editor?.changeZoom(0.1) }
     @objc private func zoomOut() { editor?.changeZoom(-0.1) }
     @objc private func resetZoom() { editor?.changeZoom(0) }

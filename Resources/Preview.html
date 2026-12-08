@@ -54,8 +54,18 @@
     code { padding: .12em .25em; }
     pre { max-width: 100%; padding: 14px; overflow: auto; text-align: start; }
     pre code { background: none; padding: 0; }
-    table { display: block; max-width: 100%; overflow: auto; border-collapse: collapse; }
+    .table-scroll { overflow-x: auto; margin: 0 0 .95em; }
+    .table-scroll table { margin: 0; border-collapse: collapse; }
     th, td { padding: .3em .65em; border: 1px solid var(--edge); text-align: start; }
+    th { position: relative; min-width: 5em; overflow-wrap: normal; }
+    .column-resize {
+      position: absolute; inset: 0 0 0 auto; width: 9px; padding: 0;
+      border: 0; background: transparent; cursor: col-resize; touch-action: none;
+    }
+    .column-resize:hover, .column-resize:focus-visible, .column-resize[data-dragging] {
+      background: color-mix(in srgb, var(--marker) 38%, transparent);
+    }
+    .table-scroll:has([data-dragging]) { user-select: none; }
     img { max-width: 100%; height: auto; }
     main { scrollbar-width: thin; }
     .diagram { overflow: auto; margin: 0 0 .95em; }

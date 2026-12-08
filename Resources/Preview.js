@@ -175,12 +175,81 @@ markdownRenderer.core.ruler.push("preview_metadata", state => {
     });
 });
 
+const resizedTables = new Map();
+
+function installTableResizers() {
+    const occurrences = new Map();
+    for (const table of content.querySelectorAll("table")) {
+        const headers = Array.from(table.tHead?.rows[0]?.cells || []);
+        if (!headers.length) continue;
+        const title = JSON.stringify(headers.map(cell => cell.textContent));
+        const occurrence = occurrences.get(title) || 0;
+        occurrences.set(title, occurrence + 1);
+        const key = title + occurrence;
+        const wrapper = document.createElement("div");
+        wrapper.className = "table-scroll";
+        table.before(wrapper);
+        wrapper.append(table);
+        const group = document.createElement("colgroup");
+        const columns = headers.map(() => group.appendChild(document.createElement("col")));
+        table.prepend(group);
+
+        const measure = () => headers.map(cell => cell.getBoundingClientRect().width);
+        const setWidths = widths => {
+            table.style.tableLayout = "fixed";
+            table.style.width = widths.reduce((total, width) => total + width, 0) + "px";
+            columns.forEach((column, index) => column.style.width = widths[index] + "px");
+        };
+        const savedWidths = resizedTables.get(key);
+        if (savedWidths) setWidths(savedWidths);
+
+        headers.forEach((cell, index) => {
+            const handle = document.createElement("button");
+            handle.className = "column-resize";
+            handle.setAttribute("aria-label", "Ширина столбца " + cell.textContent);
+            handle.title = "Перетащите для изменения ширины";
+            cell.append(handle);
+            let drag;
+            const resize = (widths, delta) => {
+                const newWidths = widths.slice();
+                const style = getComputedStyle(cell);
+                const minimum = parseFloat(style.minWidth) + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+                newWidths[index] = Math.max(minimum, widths[index] + delta);
+                setWidths(newWidths);
+                resizedTables.set(key, newWidths);
+            };
+            handle.addEventListener("pointerdown", event => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                handle.setPointerCapture(event.pointerId);
+                drag = { start: event.clientX + wrapper.scrollLeft, widths: measure() };
+                handle.dataset.dragging = "";
+            });
+            handle.addEventListener("pointermove", event => {
+                if (drag) resize(drag.widths, event.clientX + wrapper.scrollLeft - drag.start);
+            });
+            handle.addEventListener("lostpointercapture", () => {
+                drag = null;
+                delete handle.dataset.dragging;
+                if (currentAnchor) alignPreview(currentAnchor);
+            });
+            handle.addEventListener("keydown", event => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                event.preventDefault();
+                resize(measure(), event.key === "ArrowRight" ? 12 : -12);
+                if (currentAnchor) alignPreview(currentAnchor);
+            });
+        });
+    }
+}
+
 function updatePreview(text, markdown, anchor) {
     if (text !== lastText || markdown !== lastMode) {
         const previousScroll = window.scrollY;
         sourceLines = text.split(/\r\n|\n|\r/);
         if (markdown) {
             content.innerHTML = markdownRenderer.render(text);
+            installTableResizers();
             diagramQueue = diagramQueue.then(renderDiagrams);
         } else {
             const pre = document.createElement("pre");
@@ -381,7 +450,7 @@ content.addEventListener("change", event => {
 });
 
 content.addEventListener("click", event => {
-    if (event.target.closest("input")) return;
+    if (event.target.closest("input, .column-resize")) return;
     const selection = window.getSelection();
     if (!currentAnchor || event.target.closest("a") || (selection && !selection.isCollapsed)) return;
     const block = event.target.closest("[data-first-line]");

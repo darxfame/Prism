@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 final class TextDocumentController: NSDocumentController {
     override func typeForContents(of url: URL) throws -> String {
@@ -54,8 +55,36 @@ struct TextFile {
 
 @objc(TextDocument)
 final class TextDocument: NSDocument {
+    private struct DiskStamp: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modified: timespec
+        let changed: timespec
+
+        init?(_ url: URL) {
+            var info = stat()
+            let result = url.withUnsafeFileSystemRepresentation { path in
+                path.map { fstatat(AT_FDCWD, $0, &info, 0) } ?? -1
+            }
+            guard result == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modified = info.st_mtimespec
+            changed = info.st_ctimespec
+        }
+
+        static func == (lhs: DiskStamp, rhs: DiskStamp) -> Bool {
+            lhs.device == rhs.device && lhs.inode == rhs.inode && lhs.size == rhs.size
+                && lhs.modified.tv_sec == rhs.modified.tv_sec && lhs.modified.tv_nsec == rhs.modified.tv_nsec
+                && lhs.changed.tv_sec == rhs.changed.tv_sec && lhs.changed.tv_nsec == rhs.changed.tv_nsec
+        }
+    }
+
     private var contents = TextFile()
     private var savedBytes: Data?
+    private var diskStamp: DiskStamp?
     private weak var editor: EditorController?
     private weak var windowToJoin: NSWindow?
 
@@ -71,8 +100,18 @@ final class TextDocument: NSDocument {
     override class var autosavesInPlace: Bool { true }
     override class var preservesVersions: Bool { false }
 
+    override var fileURL: URL? {
+        didSet {
+            if let editor, editor.isViewLoaded {
+                (editor.view.window as? DocumentWindow)?.refreshWorkspaceControls()
+            }
+        }
+    }
+
     override func read(from url: URL, ofType typeName: String) throws {
+        let stamp = DiskStamp(url)
         try super.read(from: url, ofType: typeName)
+        diskStamp = stamp
         storeVersion(of: url)
     }
 
@@ -101,6 +140,70 @@ final class TextDocument: NSDocument {
             savedBytes = try contents.data()
             storeVersion(of: url)
         }
+    }
+
+    private var hasLocalEdits: Bool { isDocumentEdited || hasUnautosavedChanges }
+
+    func checkForDiskChanges() {
+        guard !hasLocalEdits, let url = fileURL, let stamp = DiskStamp(url), stamp != diskStamp else { return }
+        try? reloadFromDisk()
+    }
+
+    func requestDiskReload() {
+        guard let url = fileURL, let window = editor?.view.window else { return }
+        guard hasLocalEdits else {
+            reloadAndPresentError()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Перечитать файл с диска?"
+        alert.informativeText = "Несохранённые правки в этой вкладке будут сброшены."
+        alert.addButton(withTitle: "Отмена")
+        alert.addButton(withTitle: "Перечитать")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertSecondButtonReturn, let self, self.fileURL == url else { return }
+            self.reloadAndPresentError(discardLocalEdits: true)
+        }
+    }
+
+    private func reloadAndPresentError(discardLocalEdits: Bool = false) {
+        do {
+            try reloadFromDisk(discardLocalEdits: discardLocalEdits)
+        } catch {
+            presentError(error)
+        }
+    }
+
+    func reloadFromDisk(discardLocalEdits: Bool = false) throws {
+        // AppKit runs this document's saves on the main thread as well.
+        guard (discardLocalEdits || !hasLocalEdits), let url = fileURL else { return }
+        guard let stamp = DiskStamp(url) else {
+            throw CocoaError(.fileReadNoSuchFile, userInfo: [NSURLErrorKey: url])
+        }
+        let bytes = try Data(contentsOf: url)
+        let documentURL = url as NSURL
+        documentURL.removeAllCachedResourceValues()
+        let metadata = try documentURL.resourceValues(forKeys: [.contentModificationDateKey])
+        let modificationDate = metadata[.contentModificationDateKey] as? Date
+        guard DiskStamp(url) == stamp else {
+            throw CocoaError(.fileReadUnknown, userInfo: [
+                NSURLErrorKey: url,
+                NSLocalizedDescriptionKey: "Файл изменился во время чтения. Повторите попытку."
+            ])
+        }
+        if bytes == savedBytes && !hasLocalEdits {
+            if stamp != diskStamp { fileModificationDate = modificationDate }
+            diskStamp = stamp
+            return
+        }
+        diskStamp = stamp
+        contents = try TextFile(data: bytes)
+        savedBytes = bytes
+        fileModificationDate = modificationDate
+        storeVersion(of: url)
+        undoManager?.removeAllActions()
+        updateChangeCount(.changeCleared)
+        editor?.reloadDocument(preservingSelection: true)
     }
 
     private func storeVersion(of url: URL) {
