@@ -11,32 +11,65 @@
   <script defer src="editor.js"></script>
 </head>
 <body>
-  <header>
-    <div class="tools" aria-label="Файл">
-      <button id="new" title="Новый файл (Ctrl+N)" aria-label="Новый файл">+</button>
-      <button id="open" title="Открыть файл (Ctrl+O)">Открыть…</button>
-      <button id="save" title="Сохранить (Ctrl+S)">Сохранить</button>
-      <button id="find" title="Найти и заменить (Ctrl+F)">Найти</button>
-      <button id="numbers" title="Номера строк" aria-pressed="false">123</button>
+  <header aria-label="Панель инструментов">
+    <div class="tools" role="group" aria-label="Файл">
+      <button type="button" class="tool-icon" id="new" title="Новый файл (Ctrl+N)" aria-label="Новый файл">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 3H4v14h12v-5M8 3v5h5M8 3l5 5m1 1h6m-3-3v6"/></svg>
+      </button>
+      <button type="button" class="tool-icon" id="open" title="Открыть файл (Ctrl+O)" aria-label="Открыть файл">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 15.5V5.2h5l2 2H17v2.3m0 6H2.5l3-6h13l-1.5 6Z"/></svg>
+      </button>
+      <button type="button" class="tool-icon" id="save" title="Сохранить (Ctrl+S)" aria-label="Сохранить">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h12l2 2v12H3Zm4 0v5h6V3m-7 14v-5h8v5"/></svg>
+      </button>
     </div>
-    <div class="tools" aria-label="Режим просмотра">
-      <button data-view="source" aria-pressed="false">Исходник</button>
-      <button data-view="split" aria-pressed="true">Рядом</button>
-      <button data-view="stack" aria-pressed="false">Снизу</button>
-      <button data-view="reading" aria-pressed="false">Чтение</button>
+    <div class="tools" role="group" aria-label="Редактор">
+      <button type="button" class="tool-icon" id="find" title="Найти и заменить (Ctrl+F)" aria-label="Найти и заменить">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="4.8"/><path d="m12 12 4.5 4.5"/></svg>
+      </button>
+      <button type="button" class="tool-icon" id="numbers" aria-pressed="false" title="Номера строк" aria-label="Номера строк">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 4h9M8 10h9M8 16h9M3 3h1v3m-1 0h2m-2 2.5a1 1 0 0 1 2 0c0 .8-1 1.2-2 2.5h2m-2 3h2l-1.25 1H4a1 1 0 0 1 0 2H3"/></svg>
+      </button>
+      <button type="button" class="tool-icon" id="column-editor" title="Редактор столбца" aria-label="Редактор столбца">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 4h6v12H3Zm11 0h3m-3 6h3m-3 6h3M12 3v14"/></svg>
+      </button>
     </div>
-    <div class="tools" aria-label="Масштаб">
-      <button id="zoom-out" title="Уменьшить (Ctrl + колесо вниз)" aria-label="Уменьшить масштаб">−</button>
+    <div class="tools" role="group" aria-label="Режим просмотра">
+      <button type="button" class="tool-icon" data-view="source" aria-pressed="false" title="Только исходник" aria-label="Исходник">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 6-4 4 4 4m8-8 4 4-4 4m-3-10-2 12"/></svg>
+      </button>
+      <button type="button" class="tool-icon" data-view="split" aria-pressed="true" title="Исходник и предпросмотр рядом" aria-label="Исходник и предпросмотр рядом">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="4" width="15" height="12" rx="1"/><path d="M10 4v12M5 8h2m-2 3h2m5-3h3m-3 3h3"/></svg>
+      </button>
+      <button type="button" class="tool-icon" data-view="stack" aria-pressed="false" title="Предпросмотр под исходником" aria-label="Предпросмотр снизу">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3" width="15" height="14" rx="1"/><path d="M2.5 10h15M6 6.5h8m-8 7h8"/></svg>
+      </button>
+      <button type="button" class="tool-icon" data-view="reading" aria-pressed="false" title="Только предпросмотр" aria-label="Чтение">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5C8 3.5 5.2 3.3 2.5 4v11c2.7-.7 5.5-.5 7.5 1 2-1.5 4.8-1.7 7.5-1V4c-2.7-.7-5.5-.5-7.5 1Zm0 0v11"/></svg>
+      </button>
+    </div>
+    <div class="tools" role="group" aria-label="Масштаб и линейки">
+      <button type="button" class="tool-icon" id="zoom-out" title="Уменьшить (Ctrl + колесо вниз)" aria-label="Уменьшить масштаб">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 10h10"/></svg>
+      </button>
       <output id="zoom-level" aria-label="Масштаб страницы">115 %</output>
-      <button id="zoom-in" title="Увеличить (Ctrl + колесо вверх)" aria-label="Увеличить масштаб">+</button>
-      <button id="zoom-reset" title="Вернуть 100 % (Ctrl+0)">Сбросить</button>
-      <button id="ruler-toggle" title="Линейки чтения (Ctrl+Shift+U)" aria-pressed="false">Линейки</button>
+      <button type="button" class="tool-icon" id="zoom-in" title="Увеличить (Ctrl + колесо вверх)" aria-label="Увеличить масштаб">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 10h10m-5-5v10"/></svg>
+      </button>
+      <button type="button" id="zoom-reset" title="Вернуть 100 % (Ctrl+0)">Сбросить</button>
+      <button type="button" class="tool-icon" id="ruler-toggle" aria-pressed="false" title="Линейки чтения (Ctrl+Shift+U)" aria-label="Линейки чтения">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m2.5 12.5 10-10 5 5-10 10Zm3.5-3.5 2 2m.5-4.5 1.5 1.5m1-4 2 2"/></svg>
+      </button>
     </div>
-    <div class="tools" aria-label="Рабочие группы">
-      <button id="workspace-split" aria-pressed="false" title="Разделить рабочую область на две группы">Split</button>
-      <button id="workspace-move" disabled title="Перенести вкладку в другую группу">Перенести</button>
+    <div class="tools" role="group" aria-label="Рабочие группы">
+      <button type="button" class="tool-icon" id="workspace-split" aria-pressed="false" title="Разделить рабочую область на две группы" aria-label="Разделить или объединить рабочие группы">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="1"/><path d="M10 3v14M2 7h16"/></svg>
+      </button>
+      <button type="button" class="tool-icon" id="workspace-move" disabled title="Перенести вкладку в другую группу" aria-label="Перенести вкладку в другую группу">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3v14m-7-8h14m-3-3 3 3-3 3"/></svg>
+      </button>
     </div>
-    <select id="outline" aria-label="Оглавление">
+    <select id="outline" aria-label="Оглавление" title="Оглавление">
       <option value="">Оглавление</option>
     </select>
   </header>

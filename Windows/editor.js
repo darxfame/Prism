@@ -293,6 +293,7 @@ async function fileAction(action,takeFocus = false,done = "") {
 }
 const open = format=>fileAction(()=>window.prism.open(focused,format),true);
 function command(name) {
+    if (document.querySelector("dialog[open]")) return;
     const group=groups[focused], doc=group.active;
     if (name==="open") open();
     else if (name==="open1251") open("windows1251");
@@ -315,7 +316,7 @@ function updateNumbers() {
     groups.forEach(group=>{group.editing.setNumbers(showNumbers); group.positionEditor();});
 }
 for (const [id,name] of [["open","open"],["new","new"],["save","save"],["workspace-split","split"],
-    ["workspace-move","move"],["find","find"],["numbers","numbers"],["ruler-toggle","rulers"]]) {
+    ["workspace-move","move"],["find","find"],["column-editor","columnEditor"],["numbers","numbers"],["ruler-toggle","rulers"]]) {
     $(id).addEventListener("click",()=>command(name));
 }
 for (const button of modes) button.addEventListener("click",()=>{

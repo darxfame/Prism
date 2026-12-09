@@ -291,9 +291,14 @@ function installMenu() {
                 {label:"Дублировать",accelerator:"CmdOrCtrl+D",click:command("duplicate")},
                 {label:"Удалить",accelerator:"CmdOrCtrl+Shift+K",click:command("deleteLines")},
                 {label:"Объединить",click:command("joinLines")},
-                {label:"Сортировать выделенные строки",click:command("sortLines")},
+                {label:"Сортировать по возрастанию",click:command("sortLines")},
+                {label:"Сортировать по убыванию",click:command("sortDown")},
+                {label:"Сортировать целые числа",click:command("sortInteger")},
+                {label:"Обратить порядок строк",click:command("reverseLines")},
+                {label:"Удалить повторяющиеся строки",click:command("deduplicateLines")},
                 {label:"Удалить завершающие пробелы",click:command("trimLines")}
-            ]}
+            ]},
+            {label:"Редактор столбца…",accelerator:"Alt+C",click:command("columnEditor")}
         ]},
         {label:"Вид", submenu:[
             {label:"Увеличить",accelerator:"CmdOrCtrl+Plus",click:command("zoomIn")},
@@ -391,6 +396,41 @@ async function checkTextEditor() {
     await waitFor(select+".value==='x  \\na\\nβ x\\n'","Unsaved edits did not survive tab switch");
     await run(select+".focus(); document.execCommand('undo')");
     await waitFor(select+".value==='b  \\na\\nβ b\\n'","Undo history did not survive tab switch");
+    const type = async (text,start,end=start) => run("(() => {const e="+select+"; e.focus(); e.select();"
+        +"document.execCommand('insertText',false,"+JSON.stringify(text)+"); e.setSelectionRange("+start+","+end+");})()");
+    await type("a\nb",2);
+    lines.items.find(item => item.label === "Удалить").click();
+    await waitFor(select+".value==='a\\n'","Deleting the last line dropped the previous newline");
+    await run("document.execCommand('undo')");
+    await waitFor(select+".value==='a\\nb'","Final-line delete was not undoable");
+    await type("aa\nbb\ncc",1,5);
+    lines.items.find(item => item.label === "Объединить").click();
+    await waitFor(select+".value==='aa bb\\ncc'","Joining ignored selection boundaries");
+    await type("2\n10\n",0);
+    lines.items.find(item => item.label === "Сортировать по возрастанию").click();
+    await waitFor(select+".value==='10\\n2\\n'","Plain sort used numeric order or changed final newline");
+    lines.items.find(item => item.label === "Сортировать целые числа").click();
+    await waitFor(select+".value==='2\\n10\\n'","Explicit numeric sort failed");
+    const geometry="ab\nx\n\tZ\n👩‍💻\ne\u0301";
+    await type(geometry,2);
+    await run("document.querySelector('#column-editor').click(); document.querySelector('dialog [name=literal]').value='!';"
+        +"document.querySelector('dialog button[value=text]').click()");
+    await waitFor(select+".value==="+JSON.stringify("ab!\nx !\n  !  Z\n👩‍💻 !\ne\u0301 !"),"Column fill did not respect tabs or graphemes");
+    await run("document.execCommand('undo')");
+    await waitFor(select+".value==="+JSON.stringify(geometry),"Column fill did not undo as one edit");
+    await type("a\nb\nc",0);
+    menu.items.find(item => item.label === "Редактор столбца…").click();
+    await waitFor("!!document.querySelector('dialog[open]')","Column editor did not open from the menu");
+    await run("document.querySelector('dialog [name=initial]').value='9223372036854775807';"
+        +"document.querySelector('dialog button[value=numbers]').click()");
+    await waitFor("document.querySelector('dialog [role=alert]').textContent.includes('64-битных')"
+        +"&& "+select+".value==='a\\nb\\nc'","64-bit overflow caused partial editing");
+    await run("document.querySelector('dialog [name=initial]').value='9007199254740991';"
+        +"document.querySelector('dialog button[value=numbers]').click()");
+    await waitFor(select+".value==='9007199254740991a\\n9007199254740992b\\n9007199254740993c'","Column number sequence lost 64-bit precision");
+    await run("document.execCommand('undo')");
+    await waitFor(select+".value==='a\\nb\\nc'","Numeric fill did not undo as one edit");
+
 }
 
 async function checkWorkspaceSplit() {
@@ -495,7 +535,7 @@ async function runSmoke(report) {
                 await checkReadingControls(frame);
                 await checkTextEditor();
                 await checkWorkspaceSplit();
-                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, PlantUML zoom width/scroll/reset, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save, two workspace groups and split move with Undo\n");
+                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, PlantUML zoom width/scroll/reset, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save, two workspace groups and split move with Undo, line/column parity\n");
                 return;
             }
         }
