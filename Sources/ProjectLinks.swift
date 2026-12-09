@@ -4,6 +4,12 @@ enum ProjectLinks {
     static let repository = URL(string: "https://github.com/darxfame/Prism")!
     private static let latestAPI = URL(string: "https://api.github.com/repos/darxfame/Prism/releases/latest")!
 
+    #if arch(arm64)
+    static let archiveName = "Prism-macOS-arm64.zip"
+    #else
+    static let archiveName = "Prism-macOS-x86_64.zip"
+    #endif
+
     struct Release: Decodable {
         let tag_name: String
         let draft: Bool
@@ -13,9 +19,14 @@ enum ProjectLinks {
         struct Asset: Decodable { let name: String }
 
         var page: URL { ProjectLinks.repository.appending(path: "releases/tag").appending(path: tag_name) }
+        var isSignedUpdate: Bool { assets.contains { $0.name == ProjectLinks.archiveName + ".sig" } }
+
+        func downloadURL(asset: String) -> URL {
+            ProjectLinks.repository.appending(path: "releases/download").appending(path: tag_name).appending(path: asset)
+        }
     }
 
-    private struct Version: Comparable {
+    struct Version: Comparable {
         let parts: [Int]
 
         init?(_ value: String) {
@@ -33,14 +44,9 @@ enum ProjectLinks {
     }
 
     static func availableRelease(_ release: Release, installed: String) -> Bool {
-        guard !release.draft, !release.prerelease,
+        guard release.tag_name.hasPrefix("v"), !release.draft, !release.prerelease,
               let current = Version(installed), let remote = Version(release.tag_name), current < remote else { return false }
-        #if arch(arm64)
-        let asset = "Prism-macOS-arm64.zip"
-        #else
-        let asset = "Prism-macOS-x86_64.zip"
-        #endif
-        return release.assets.contains { $0.name == asset }
+        return release.assets.contains { $0.name == archiveName }
     }
 
     static func latestRelease() async throws -> Release? {

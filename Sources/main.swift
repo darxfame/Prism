@@ -3,11 +3,20 @@ import AppKit
 #if PRISM_CHECKS
 try runCheckCommand()
 #else
-let application = NSApplication.shared
-let delegate = ApplicationDelegate()
-application.delegate = delegate
-application.setActivationPolicy(.regular)
-application.run()
+if CommandLine.arguments.dropFirst().first == AppUpdate.helperArgument {
+    do {
+        try AppUpdate.install(arguments: CommandLine.arguments)
+    } catch {
+        NSLog("Prism update was not installed: %@", error.localizedDescription)
+        exit(EXIT_FAILURE)
+    }
+} else {
+    let application = NSApplication.shared
+    let delegate = ApplicationDelegate()
+    application.delegate = delegate
+    application.setActivationPolicy(.regular)
+    application.run()
+}
 #endif
 
 final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
@@ -27,6 +36,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private weak var sqlMenuItem: NSMenuItem?
     private weak var closingDocument: TextDocument?
     private var checkingForUpdates = false
+    private var pendingUpdate: AppUpdate.Pending?
+    private var updateTimer: Timer?
     private let lastDocument = LastDocument()
     private let editorExtensions = EditorExtensionStore()
     private var runningClassicPlugin = false
@@ -377,6 +388,15 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             }
         }
         diskRefresh?.tolerance = 0.2
+        if AppUpdate.canUpdate() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(8)) { [weak self] in
+                self?.refreshUpdates(interactive: false)
+            }
+            updateTimer = Timer.scheduledTimer(withTimeInterval: 6 * 60 * 60, repeats: true) { [weak self] _ in
+                self?.refreshUpdates(interactive: false)
+            }
+            updateTimer?.tolerance = 15 * 60
+        }
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -449,6 +469,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     func applicationWillTerminate(_ notification: Notification) {
         if let url = closingDocument?.fileURL { lastDocument.remember(url) }
+        do {
+            try pendingUpdate?.scheduleAfterQuit()
+        } catch {
+            NSLog("Could not start the Prism update installer: %@", error.localizedDescription)
+        }
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
@@ -1094,8 +1119,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         NSWorkspace.shared.open(ProjectLinks.repository)
     }
 
-    @objc private func checkForUpdates() {
+    @objc private func checkForUpdates() { refreshUpdates(interactive: true) }
+
+    private func refreshUpdates(interactive: Bool) {
         guard !checkingForUpdates else { return }
+        guard interactive || pendingUpdate == nil else { return }
         checkingForUpdates = true
         let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
         Task { @MainActor [weak self] in
@@ -1104,23 +1132,31 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             let alert = NSAlert()
             var releasePage: URL?
             do {
-                if let release = try await ProjectLinks.latestRelease() {
-                    if ProjectLinks.availableRelease(release, installed: current) {
+                if let pendingUpdate = self.pendingUpdate {
+                    alert.messageText = "Prism \(pendingUpdate.version) готов к установке"
+                    alert.informativeText = "Обновление установится при завершении Prism."
+                } else if let release = try await ProjectLinks.latestRelease(),
+                          ProjectLinks.availableRelease(release, installed: current) {
+                    if AppUpdate.canUpdate(), release.isSignedUpdate {
+                        let pending = try await AppUpdate.download(release)
+                        self.pendingUpdate = pending
+                        alert.messageText = "Prism \(pending.version) готов к установке"
+                        alert.informativeText = "Обновление установится при завершении Prism."
+                    } else {
                         alert.messageText = "Доступно обновление \(release.tag_name)"
-                        alert.informativeText = "Установленная версия \(current). Загрузите новую сборку со страницы выпуска на GitHub."
+                        alert.informativeText = "Установленная версия \(current). Новая сборка доступна на GitHub."
                         alert.addButton(withTitle: "Открыть выпуск")
                         alert.addButton(withTitle: "Позже")
                         releasePage = release.page
-                    } else {
-                        alert.messageText = "Нет более нового выпуска для этого Mac"
                     }
                 } else {
-                    alert.messageText = "На GitHub ещё нет опубликованных выпусков"
+                    alert.messageText = "Нет более нового выпуска для этого Mac"
                 }
             } catch {
-                alert.messageText = "Не удалось проверить обновления"
+                alert.messageText = "Не удалось подготовить обновление"
                 alert.informativeText = error.localizedDescription
             }
+            guard interactive else { return }
             if let parent = NSApp.keyWindow, parent.attachedSheet == nil {
                 alert.beginSheetModal(for: parent) { response in
                     if response == .alertFirstButtonReturn, let releasePage { NSWorkspace.shared.open(releasePage) }
