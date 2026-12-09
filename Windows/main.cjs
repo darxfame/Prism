@@ -419,14 +419,20 @@ async function checkTextEditor() {
     await run("document.execCommand('undo')");
     await waitFor(select+".value==="+JSON.stringify(geometry),"Column fill did not undo as one edit");
     await type("a\nb\nc",0);
+    await waitFor(select+".value==='a\\nb\\nc' && "+select+".selectionStart===0 && "+select+".selectionEnd===0",
+        "Numeric fill fixture lost textarea focus or selection");
     menu.items.find(item => item.label === "Редактор столбца…").click();
-    await waitFor("!!document.querySelector('dialog[open]')","Column editor did not open from the menu");
-    await run("document.querySelector('dialog [name=initial]').value='9223372036854775807';"
-        +"document.querySelector('dialog button[value=numbers]').click()");
-    await waitFor("document.querySelector('dialog [role=alert]').textContent.includes('64-битных')"
-        +"&& "+select+".value==='a\\nb\\nc'","64-bit overflow caused partial editing");
-    await run("document.querySelector('dialog [name=initial]').value='9007199254740991';"
-        +"document.querySelector('dialog button[value=numbers]').click()");
+    await waitFor("!!document.querySelector('dialog[open] [name=initial]')","Column editor did not open from the menu");
+    const submitNumbers = number => run("(() => {const dialog=document.querySelector('dialog[open]');"
+        +"dialog.querySelector('[name=initial]').value="+JSON.stringify(number)+";"
+        +"const form=dialog.querySelector('form'), button=dialog.querySelector('button[value=numbers]');"
+        +"form.requestSubmit(button); return {message:dialog.querySelector('[role=alert]').textContent,"
+        +"text:document.querySelector('textarea:not([hidden])').value,open:dialog.open};})()");
+    const overflow = await submitNumbers("9223372036854775807");
+    if (!overflow?.open || overflow.text!=="a\nb\nc" || !overflow.message.includes("64-битных")) {
+        throw new Error("Column overflow must leave the entire buffer unchanged: "+JSON.stringify(overflow));
+    }
+    await submitNumbers("9007199254740991");
     await waitFor(select+".value==='9007199254740991a\\n9007199254740992b\\n9007199254740993c'","Column number sequence lost 64-bit precision");
     await run("document.execCommand('undo')");
     await waitFor(select+".value==='a\\nb\\nc'","Numeric fill did not undo as one edit");
