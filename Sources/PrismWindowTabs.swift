@@ -7,6 +7,7 @@ final class PrismWindowTabs {
         init(_ window: DocumentWindow) { self.window = window }
     }
 
+    var splitWorkspace: WorkspaceSplit?
     private var entries: [Entry] = []
     private(set) weak var selected: DocumentWindow?
     var windows: [DocumentWindow] { entries.compactMap(\.window) }
@@ -28,6 +29,7 @@ final class PrismWindowTabs {
             if !previous.styleMask.contains(.fullScreen) { window.setFrame(previous.frame, display: false) }
             previous.refreshPrismTabs()
         }
+        splitWorkspace?.attach(to: window)
         refresh()
         window.presentPrismWindow(sender)
         for sibling in windows where sibling !== window {

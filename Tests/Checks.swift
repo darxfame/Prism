@@ -182,11 +182,16 @@ func runEditorToolsCheck() throws {
         guard controller.layout == 1, let window = parent as? DocumentWindow else {
             finish("JSON-RPC must keep its source editor when a Markdown layout is requested")
         }
-        window.setCommandsVisible(true)
-        guard window.toolbar?.items.contains(where: { ["Режим просмотра", "Линейки"].contains($0.label) }) == false else {
-            finish("Markdown-specific commands must not appear in the JSON-RPC toolbar")
+        let items = window.toolbar?.items ?? []
+        guard let modes = items.first(where: { $0.label == "Режим просмотра" })?.view as? NSSegmentedControl,
+              modes.selectedSegment == 1, (0..<modes.segmentCount).allSatisfy({
+                  modes.isEnabled(forSegment: $0) == ($0 == 1)
+              }),
+              (items.first(where: { $0.label == "Оглавление" })?.view as? NSButton)?.isEnabled == false,
+              (items.first(where: { $0.label == "Линейки" })?.view as? NSButton)?.isEnabled == false,
+              (items.first(where: { $0.label == "Разделить рабочую область" })?.view as? NSButton)?.isEnabled == true else {
+            finish("JSON-RPC must retain the toolbar slots, with only source mode and non-Markdown actions enabled")
         }
-        window.setCommandsVisible(false)
         guard let treeButton = views(NSButton.self, in: controller.view).first(where: {
             $0.accessibilityLabel() == "Дерево объектов"
         }) else { finish("Missing JSON tree icon") }
@@ -958,7 +963,7 @@ func runDocumentCheck() throws {
     let prefs = UserDefaults.standard
     let rulerKeys = ["ShowPreviewRulers", "PreviewReadingWidth", "PreviewReadingHeight",
                      "PreviewLeftMargin", "PreviewRightMargin", "PreviewTextAlignment", "EditorOnRight",
-                     "OutlineVisible", "MarkdownLayout", "ToolbarPinned", "ThemeAppearance", "ThemeLightPalette", "ThemeDarkPalette",
+                     "OutlineVisible", "MarkdownLayout", "ToolbarVisible", "ThemeAppearance", "ThemeLightPalette", "ThemeDarkPalette",
                      LastDocument.preferenceKey]
     let oldPrefs = rulerKeys.map { prefs.object(forKey: $0) }
     rulerKeys.forEach { prefs.removeObject(forKey: $0) }
@@ -1006,11 +1011,11 @@ func runDocumentCheck() throws {
                                              context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
                 background.mouseMoved(with: move)
             }
-            guard controller.layout == 2, !window.showsEditorCommands else {
-                finish("Markdown must start in split mode with toolbar commands hidden")
+            guard controller.layout == 2, window.toolbar?.isVisible == true else {
+                finish("Markdown must start in split mode with its toolbar visible")
             }
             guard window.toolbar?.items.contains(where: { $0.label == "История" }) == true else {
-                finish("History must remain available when hover commands are hidden")
+                finish("History must keep its permanent toolbar slot")
             }
             let reloadItem = window.toolbar?.items.first(where: { $0.label == "Обновить с диска" })
             let reloadCommand = NSApp.mainMenu?.items.compactMap(\.submenu)
@@ -1080,13 +1085,9 @@ func runDocumentCheck() throws {
                 finish("Second double-click did not restore the window size")
             }
             window.makeKeyAndOrderFront(nil)
-            let windowActions = window.toolbar?.items.compactMap { $0.view as? NSButton }
-                .filter { $0.accessibilityLabel() == "Управление окном" } ?? []
-            guard windowActions.count == 1,
-                  NSApp.windowsMenu?.items.contains(where: { $0.title == "Развернуть или восстановить" }) == true,
-                  let zoom = window.windowActionsMenu().items.first(where: { $0.title == "Развернуть или восстановить" }),
+            guard let zoom = NSApp.windowsMenu?.items.first(where: { $0.title == "Развернуть или восстановить" }),
                   let action = zoom.action else {
-                finish("Missing window actions outside the native traffic lights")
+                finish("Missing zoom command in the Window menu")
             }
             close.isHidden = true
             guard NSApp.sendAction(action, to: zoom.target, from: zoom),
@@ -1126,14 +1127,16 @@ func runDocumentCheck() throws {
                 hover(NSPoint(x: center.x + 55, y: center.y))
                 guard swap.isHidden else { finish("Swap button remained visible away from the divider") }
                 let top = content.convert(NSPoint(x: divider.frame.midX, y: divider.frame.maxY - 5), to: nil)
-                let beforeReveal = divider.frame
+                let beforeHover = divider.frame
+                let identifiers = window.toolbar?.items.map(\.itemIdentifier)
                 hover(top)
                 content.layoutSubtreeIfNeeded()
                 let labels = Set(window.toolbar?.items.map(\.label) ?? [])
-                guard window.showsEditorCommands, divider.frame == beforeReveal,
-                      Set(["Режим просмотра", "Поиск", "Линейки", "История", "Клавиши"]).isSubset(of: labels),
+                guard divider.frame == beforeHover, identifiers == window.toolbar?.items.map(\.itemIdentifier),
+                      Set(["Режим просмотра", "Поиск", "Линейки", "История", "Клавиши",
+                           "Разделить рабочую область"]).isSubset(of: labels),
                       let directModes = window.toolbar?.items.compactMap({ $0.view as? NSSegmentedControl }).first else {
-                    finish("Top hover did not reveal direct commands without moving the editor")
+                    finish("Top hover must not move editor or toolbar commands")
                 }
                 let buttons = window.toolbar?.items.compactMap { $0.view as? NSButton } ?? []
                 guard buttons.count >= 6,
@@ -1151,7 +1154,9 @@ func runDocumentCheck() throws {
                 directModes.selectedSegment = 2
                 _ = directModes.sendAction(directModes.action, to: directModes.target)
                 hover(NSPoint(x: center.x + 55, y: center.y))
-                guard !window.showsEditorCommands else { finish("Transient commands remained visible away from the top edge") }
+                guard identifiers == window.toolbar?.items.map(\.itemIdentifier) else {
+                    finish("Toolbar item order changed when the pointer moved away")
+                }
             } else {
                 finish("Missing hover control on the native divider")
             }
@@ -1477,7 +1482,7 @@ func runDocumentCheck() throws {
                                                             forName: NSApplication.willTerminateNotification, object: NSApp, queue: nil
                                                         ) { _ in
                                                             cleanup()
-                                                            print("Last document, shortcut help, saved workspace, hidden toolbar, red-button quit and editable tasks passed.")
+                                                            print("Last document, shortcut help, saved workspace, stable toolbar, red-button quit and editable tasks passed.")
                                                         }
                                                         red.performClick(nil)
                                                     }

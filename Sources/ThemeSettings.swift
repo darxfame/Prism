@@ -187,6 +187,34 @@ enum SourceLineNumbersPreference {
     }
 }
 
+enum SourceTabWidth {
+    static let didChange = Notification.Name("PrismSourceTabWidthDidChange")
+    static let options = 1...16
+    private static let key = "SourceTabWidth"
+
+    static var value: Int {
+        let saved = UserDefaults.standard.integer(forKey: key)
+        return options.contains(saved) ? saved : 4
+    }
+
+    static func set(_ width: Int) {
+        guard options.contains(width), value != width else { return }
+        UserDefaults.standard.set(width, forKey: key)
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+
+    static func paragraphStyle(font: NSFont, width: Int = value) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        style.tabStops = []
+        style.defaultTabInterval = ("0" as NSString).size(withAttributes: [.font: font]).width * CGFloat(width)
+        return style
+    }
+
+    static func advance(_ column: Int, by character: Character, width: Int) -> Int {
+        character == "\t" ? column + width - column % width : column + 1
+    }
+}
+
 final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     enum Page: Int, CaseIterable {
         case general, editor, appearance, history
@@ -224,6 +252,15 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
     private let apply = NSButton(title: "Применить", target: nil, action: nil)
     private lazy var lineNumbers = NSButton(checkboxWithTitle: "Номера строк в редакторе", target: self,
                                             action: #selector(changeLineNumbers))
+
+    private lazy var tabWidth: NSPopUpButton = {
+        let control = NSPopUpButton()
+        control.addItems(withTitles: SourceTabWidth.options.map(String.init))
+        control.setAccessibilityLabel("Ширина табуляции в столбцах")
+        control.target = self
+        control.action = #selector(changeTabWidth)
+        return control
+    }()
 
     private var applied = ThemeConfiguration()
     private var draft = ThemeConfiguration()
@@ -275,7 +312,11 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
         ])
 
         addPage(.general, controls: [closeTab, detail("Если выключено, красная кнопка завершает Prism.")])
-        addPage(.editor, controls: [lineNumbers, detail("Показывать номера слева от исходного текста. Настройка сразу применяется ко всем вкладкам.")])
+        addPage(.editor, controls: [
+            lineNumbers, detail("Показывать номера слева от исходного текста."),
+            row("Ширина табуляции", tabWidth),
+            detail("В столбцах. Применяется к исходнику, отступам и операциям над столбцами во всех вкладках.")
+        ])
         addPage(.appearance, controls: [makeAppearanceControls()])
         addPage(.history, controls: [history, detail("Отключение записи не удаляет уже сохранённые версии.")])
         sidebar.dataSource = self
@@ -286,6 +327,8 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
 
         NotificationCenter.default.addObserver(self, selector: #selector(updateLineNumbersControl),
                                                name: SourceLineNumbersPreference.didChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateTabWidthControl),
+                                               name: SourceTabWidth.didChange, object: nil)
         loadAppliedSettings()
         window?.center()
     }
@@ -445,6 +488,7 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
         closeTab.state = DocumentWindow.redButtonQuits ? .off : .on
         history.state = VersionHistory.shared.recordingEnabled ? .on : .off
         updateLineNumbersControl()
+        updateTabWidthControl()
     }
 
     @objc private func changeCloseButton() {
@@ -544,6 +588,14 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
 
     @objc private func updateLineNumbersControl() {
         lineNumbers.state = SourceLineNumbersPreference.enabled ? .on : .off
+    }
+
+    @objc private func changeTabWidth() {
+        if let title = tabWidth.titleOfSelectedItem, let width = Int(title) { SourceTabWidth.set(width) }
+    }
+
+    @objc private func updateTabWidthControl() {
+        tabWidth.selectItem(withTitle: String(SourceTabWidth.value))
     }
 
     @objc private func cancelChanges() { close() }

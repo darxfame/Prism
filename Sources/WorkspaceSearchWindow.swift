@@ -29,11 +29,10 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
 
     init(initialQuery: String) {
         super.init(window: NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
-                                    styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false))
+                                    styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false))
         window?.title = "Поиск и замена в файлах"
         window?.minSize = NSSize(width: 720, height: 500)
         window?.isReleasedWhenClosed = false
-        window?.installWindowActions()
         let editableFields = [(query, "Найти"), (replacement, "Заменить на"),
                               (filter, "Файлы: md, *.swift, !*.min.js")]
         for (field, title) in editableFields {
@@ -337,7 +336,7 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         tab.showWindows()
         guard let target = tab.windowControllers.first?.window else { return }
         target.makeKeyAndOrderFront(nil)
-        (target.contentViewController as? EditorController)?.revealSearchMatch(match.range)
+        (target as? DocumentWindow)?.ownEditor?.revealSearchMatch(match.range)
     }
 
     private var openTabs: [TextDocument] { NSDocumentController.shared.documents.compactMap { $0 as? TextDocument } }
@@ -399,7 +398,7 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         document.checkForDiskChanges()
         guard document.fileURL?.resolvingSymlinksInPath().standardizedFileURL == file.url,
               document.text.utf8.elementsEqual(file.original.utf8),
-              let editor = document.windowControllers.first?.window?.contentViewController as? EditorController,
+              let editor = (document.windowControllers.first?.window as? DocumentWindow)?.ownEditor,
               editor.applyWorkspaceReplacement(updated) else { throw WorkspaceSearchError.changed }
     }
 }

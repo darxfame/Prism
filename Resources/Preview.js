@@ -177,16 +177,19 @@ markdownRenderer.core.ruler.push("preview_metadata", state => {
 });
 
 const resizedTables = new Map();
+let tableResizeObservers = [];
 
 function installTableResizers() {
     const occurrences = new Map();
     for (const table of content.querySelectorAll("table")) {
         const headers = Array.from(table.tHead?.rows[0]?.cells || []);
+        const rows = Array.from(table.rows);
         if (!headers.length) continue;
         const title = JSON.stringify(headers.map(cell => cell.textContent));
         const occurrence = occurrences.get(title) || 0;
         occurrences.set(title, occurrence + 1);
         const key = title + occurrence;
+        const saved = resizedTables.get(key) || { widths: null, heights: [] };
         const wrapper = document.createElement("div");
         wrapper.className = "table-scroll";
         table.before(wrapper);
@@ -195,58 +198,117 @@ function installTableResizers() {
         const columns = headers.map(() => group.appendChild(document.createElement("col")));
         table.prepend(group);
 
-        const measure = () => headers.map(cell => cell.getBoundingClientRect().width);
-        const setWidths = widths => {
+        const widths = () => headers.map(cell => cell.getBoundingClientRect().width);
+        const setWidths = values => {
             table.style.tableLayout = "fixed";
-            table.style.width = widths.reduce((total, width) => total + width, 0) + "px";
-            columns.forEach((column, index) => column.style.width = widths[index] + "px");
+            table.style.width = values.reduce((total, width) => total + width, 0) + "px";
+            columns.forEach((column, index) => column.style.width = values[index] + "px");
         };
-        const savedWidths = resizedTables.get(key);
-        if (savedWidths) setWidths(savedWidths);
+        if (saved.widths) setWidths(saved.widths);
+        rows.forEach((row, index) => {
+            if (saved.heights[index]) row.style.height = saved.heights[index] + "px";
+        });
 
-        headers.forEach((cell, index) => {
+        const rail = document.createElement("div");
+        rail.className = "table-resize-rail";
+        wrapper.append(rail);
+        const makeHandle = (axis, label, measure, resize) => {
+            const column = axis === "column";
             const handle = document.createElement("button");
-            handle.className = "column-resize";
-            handle.setAttribute("aria-label", "Ширина столбца " + cell.textContent);
-            handle.title = "Перетащите для изменения ширины";
-            cell.append(handle);
+            handle.type = "button";
+            handle.className = "table-resize " + axis + "-resize";
+            handle.setAttribute("aria-label", label);
+            handle.title = column ? "Потяните границу столбца" : "Потяните границу строки";
+            rail.append(handle);
             let drag;
-            const resize = (widths, delta) => {
-                const newWidths = widths.slice();
-                const style = getComputedStyle(cell);
-                const minimum = parseFloat(style.minWidth) + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
-                newWidths[index] = Math.max(minimum, widths[index] + delta);
-                setWidths(newWidths);
-                resizedTables.set(key, newWidths);
-            };
-            handle.addEventListener("pointerdown", event => {
-                if (event.button !== 0) return;
-                event.preventDefault();
-                handle.setPointerCapture(event.pointerId);
-                drag = { start: event.clientX + wrapper.scrollLeft, widths: measure() };
-                handle.dataset.dragging = "";
-            });
-            handle.addEventListener("pointermove", event => {
-                if (drag) resize(drag.widths, event.clientX + wrapper.scrollLeft - drag.start);
-            });
-            handle.addEventListener("lostpointercapture", () => {
+            const position = event => column ? event.clientX + wrapper.scrollLeft : event.clientY + window.scrollY;
+            const finish = () => {
+                if (!drag) return;
                 drag = null;
                 delete handle.dataset.dragging;
                 if (currentAnchor) alignPreview(currentAnchor);
-            });
-            handle.addEventListener("keydown", event => {
-                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            };
+            handle.addEventListener("pointerdown", event => {
+                if (event.button !== 0 || drag) return;
                 event.preventDefault();
-                resize(measure(), event.key === "ArrowRight" ? 12 : -12);
+                handle.setPointerCapture(event.pointerId);
+                drag = { id: event.pointerId, start: position(event), size: measure() };
+                handle.dataset.dragging = "";
+            });
+            handle.addEventListener("pointermove", event => {
+                if (drag?.id === event.pointerId) resize(drag.size, position(event) - drag.start);
+            });
+            handle.addEventListener("lostpointercapture", finish);
+            handle.addEventListener("keydown", event => {
+                const increase = column ? "ArrowRight" : "ArrowDown";
+                const decrease = column ? "ArrowLeft" : "ArrowUp";
+                if (event.key !== increase && event.key !== decrease) return;
+                event.preventDefault();
+                resize(measure(), (event.key === increase ? 1 : -1) * (event.shiftKey ? 24 : 8));
                 if (currentAnchor) alignPreview(currentAnchor);
             });
-        });
+            return handle;
+        };
+
+        // One handle per boundary rather than one per cell. Pointer users can grab any
+        // point along it, while keyboard users tab through the separators only once.
+        const columnHandles = headers.map((cell, index) => makeHandle(
+            "column", "Ширина столбца " + (cell.textContent.trim() || (index + 1)), widths,
+            (startingWidths, delta) => {
+                const next = startingWidths.slice();
+                const style = getComputedStyle(cell);
+                const minimum = parseFloat(style.minWidth) + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+                next[index] = Math.max(minimum, startingWidths[index] + delta);
+                setWidths(next);
+                saved.widths = next;
+                resizedTables.set(key, saved);
+                updateHandles();
+            }
+        ));
+        const rowHandles = rows.map((row, index) => makeHandle(
+            "row", "Высота строки " + (index + 1), () => row.getBoundingClientRect().height,
+            (height, delta) => {
+                // A table row's CSS height is a minimum; wrapped content is never clipped.
+                const next = Math.max(0, Math.round(height + delta));
+                row.style.height = next + "px";
+                saved.heights[index] = next;
+                resizedTables.set(key, saved);
+                updateHandles();
+            }
+        ));
+        function updateHandles() {
+            const bounds = table.getBoundingClientRect();
+            const parent = wrapper.getBoundingClientRect();
+            const left = bounds.left - parent.left + wrapper.scrollLeft;
+            const top = bounds.top - parent.top + wrapper.scrollTop;
+            const columnEdges = headers.map(cell =>
+                Math.min(bounds.width - 4.5, cell.getBoundingClientRect().right - bounds.left));
+            const rowEdges = rows.map(row =>
+                Math.min(bounds.height - 4.5, row.getBoundingClientRect().bottom - bounds.top));
+            rail.style.left = left + "px";
+            rail.style.top = top + "px";
+            rail.style.width = bounds.width + "px";
+            rail.style.height = bounds.height + "px";
+            // Keep the outside boundary reachable without adding scrollable overflow.
+            columnHandles.forEach((handle, index) => handle.style.left = columnEdges[index] + "px");
+            rowHandles.forEach((handle, index) => handle.style.top = rowEdges[index] + "px");
+        }
+        updateHandles();
+        // Width/height shifts from the window, font or diagram/image loading must
+        // not leave the hit regions detached from the displayed table borders.
+        const observer = new ResizeObserver(updateHandles);
+        observer.observe(table);
+        headers.forEach(header => observer.observe(header));
+        rows.forEach(row => observer.observe(row));
+        tableResizeObservers.push(observer);
     }
 }
 
 function updatePreview(text, markdown, anchor) {
     if (text !== lastText || markdown !== lastMode) {
         const previousScroll = window.scrollY;
+        tableResizeObservers.forEach(observer => observer.disconnect());
+        tableResizeObservers = [];
         sourceLines = text.split(/\r\n|\n|\r/);
         if (markdown) {
             content.innerHTML = markdownRenderer.render(text);
@@ -451,7 +513,7 @@ content.addEventListener("change", event => {
 });
 
 content.addEventListener("click", event => {
-    if (event.target.closest("input, .column-resize")) return;
+    if (event.target.closest("input, .table-resize")) return;
     const selection = window.getSelection();
     if (!currentAnchor || event.target.closest("a") || (selection && !selection.isCollapsed)) return;
     const block = event.target.closest("[data-first-line]");

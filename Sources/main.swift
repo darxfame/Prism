@@ -22,9 +22,12 @@ if CommandLine.arguments.dropFirst().first == AppUpdate.helperArgument {
 final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private var editor: EditorController? {
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            return window.contentViewController as? EditorController
+            if let split = (window as? DocumentWindow)?.splitWorkspace, split.rightHasFocus {
+                return split.selectedRight?.ownEditor
+            }
+            return (window as? DocumentWindow)?.focusedEditor
         }
-        return NSApp.orderedWindows.lazy.compactMap { $0.contentViewController as? EditorController }.first
+        return NSApp.orderedWindows.lazy.compactMap { ($0 as? DocumentWindow)?.focusedEditor }.first
     }
     private var historyCleanup: Timer?
     private var diskRefresh: Timer?
@@ -46,9 +49,17 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private weak var restoreSessionMenu: NSMenu?
     private weak var tabListMenu: NSMenu?
     private var documentWindow: DocumentWindow? { (NSApp.keyWindow ?? NSApp.mainWindow) as? DocumentWindow }
+    private var focusedDocument: NSDocument? {
+        if let documentWindow {
+            if let split = documentWindow.splitWorkspace, split.rightHasFocus {
+                return split.selectedRight?.windowController?.document as? NSDocument
+            }
+            return documentWindow.windowController?.document as? NSDocument
+        }
+        return (NSApp.keyWindow ?? NSApp.mainWindow)?.windowController?.document as? NSDocument
+    }
     func applicationWillFinishLaunching(_ notification: Notification) {
         _ = TextDocumentController()
-        let documents = NSDocumentController.shared
         let menu = NSMenu()
         @discardableResult
         func addMenu(_ title: String, _ items: [NSMenuItem]) -> NSMenu {
@@ -80,23 +91,21 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             .separator(),
             command("Завершить Prism", #selector(quitApplication(_:)), "q")
         ])
-        let new = item("Новый документ", #selector(NSDocumentController.newDocument(_:)), "n")
-        let open = item("Открыть…", #selector(NSDocumentController.openDocument(_:)), "o")
-        new.target = documents
-        open.target = documents
+        let new = command("Новый документ", #selector(newInWorkspace(_:)), "n")
+        let open = command("Открыть…", #selector(openInWorkspace(_:)), "o")
         addMenu("Файл", [
             new, open,
             command("Открыть в Hex‑редакторе…", #selector(openHex), ""),
             .separator(),
-            item("Сохранить", #selector(NSDocument.save(_:)), "s"),
-            item("Сохранить как…", #selector(NSDocument.saveAs(_:)), "S"),
+            command("Сохранить", #selector(saveInWorkspace(_:)), "s"),
+            command("Сохранить как…", #selector(saveAsInWorkspace(_:)), "S"),
             command("Обновить с диска", #selector(reloadFile), "r", option: true),
             command("Открыть рабочую папку…", #selector(openWorkspaceFiles), ""),
             command("Сохранить набор открытых файлов…", #selector(saveEditorSession), ""),
             command("Добавить текущую вкладку к Diff", #selector(markTabForComparison), ""),
             command("Сравнить открытые файлы…", #selector(compareDocuments), "d", shift: true),
             command("Экспортировать Markdown в HTML…", #selector(exportHTML), ""),
-            item("Печать…", #selector(NSDocument.printDocument(_:)), "p"),
+            command("Печать…", #selector(printInWorkspace(_:)), "p"),
             command("Закрыть вкладку", #selector(closeMainDocument), "w"),
             command("Открыть последнюю закрытую вкладку", #selector(reopenClosedTab), "t", option: true),
             command("Показать текущий файл в Finder", #selector(revealFileInFinder), "")
@@ -255,14 +264,26 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         addLineCommands([.insertAbove, .insertBelow], to: insertMenu)
         insert.submenu = insertMenu
         lines.submenu = lineMenu
+        func foldLevels(_ title: String, _ action: Selector) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: title)
+            for level in 1...8 {
+                let entry = command("Уровень \(level)", action, "")
+                entry.tag = level
+                submenu.addItem(entry)
+            }
+            item.submenu = submenu
+            return item
+        }
         addMenu("Вид", [
             command("Чтение", #selector(readMode), "1"),
             command("Исходник", #selector(sourceMode), "2"),
             command("Редактор и предпросмотр рядом", #selector(sideMode), "3"),
             command("Предпросмотр снизу", #selector(bottomMode), "4"),
             command("Поменять панели местами", #selector(swapPanes), "3", shift: true),
-            command("Две панели исходника", #selector(toggleSourceSplit), ""),
-            command("Закрепить дополнительные кнопки панели", #selector(toolbar), "t", shift: true),
+            command("Разделить рабочую область", #selector(toggleWorkspaceSplit), ""),
+            command("Две панели одного файла", #selector(toggleSourceSplit), ""),
+            command("Показать панель инструментов", #selector(toolbar), "t", shift: true),
             .separator(),
             command("Оглавление", #selector(outline), "o", shift: true),
             command("История версий", #selector(history), "h", shift: true),
@@ -272,6 +293,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             command("Свернуть или развернуть блок", #selector(toggleSourceFold), ""),
             command("Свернуть все блоки", #selector(foldAllSourceBlocks), ""),
             command("Развернуть все блоки", #selector(unfoldAllSourceBlocks), ""),
+            foldLevels("Свернуть уровень", #selector(foldSourceLevel(_:))),
+            foldLevels("Развернуть уровень", #selector(unfoldSourceLevel(_:))),
+            command("Скрыть выбранные строки", #selector(hideSourceLines), ""),
+            command("Показать скрытые строки", #selector(showHiddenSourceLines), ""),
             command("Непечатаемые символы", #selector(toggleInvisibleCharacters), ""),
             command("Только чтение для этой вкладки", #selector(toggleReadOnly), ""),
             command("Наблюдать за файлом (только чтение)", #selector(toggleFollowFile), ""),
@@ -444,7 +469,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             return
         }
         let window = (sender as? NSWindow) ?? (sender as? NSButton)?.window ?? NSApp.mainWindow ?? NSApp.keyWindow
-        let active = window?.contentViewController as? EditorController ?? editor
+        let active = (window as? DocumentWindow)?.focusedEditor ?? editor
         active?.persistWorkspace()
         closingDocument = window?.windowController?.document as? TextDocument
         if let url = closingDocument?.fileURL { lastDocument.remember(url) }
@@ -453,12 +478,15 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     @objc private func closeMainDocument() {
         guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
-        if window.windowController?.document is NSDocument { closeDocument(in: window) }
+        if let document = window as? DocumentWindow, document.splitWorkspace?.rightHasFocus == true,
+           document.splitWorkspace?.selectedRight == nil { return }
+        let target = (window as? DocumentWindow)?.focusedDocumentWindow ?? window
+        if target.windowController?.document is NSDocument { closeDocument(in: target) }
         else { window.performClose(nil) }
     }
 
     func closeDocument(in window: NSWindow) {
-        guard window.attachedSheet == nil,
+        guard ((window as? DocumentWindow)?.rightWorkspace?.host ?? window).attachedSheet == nil,
               let document = window.windowController?.document as? NSDocument else { return }
         document.canClose(withDelegate: self, shouldClose: #selector(document(_:shouldClose:contextInfo:)), contextInfo: nil)
     }
@@ -484,6 +512,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         if item.action == #selector(runClassicPlugin) {
             return !runningClassicPlugin && editor?.isSourceEditable == true && documentWindow?.attachedSheet == nil
         }
+        if [#selector(newInWorkspace(_:)), #selector(openInWorkspace(_:))].contains(item.action) { return true }
+        if [#selector(saveInWorkspace(_:)), #selector(saveAsInWorkspace(_:)), #selector(printInWorkspace(_:))].contains(item.action) {
+            return focusedDocument != nil && (documentWindow?.splitWorkspace?.rightHasFocus != true || editor != nil)
+        }
+        if item.action == #selector(toggleWorkspaceSplit) {
+            item.state = documentWindow?.splitWorkspace != nil ? .on : .off
+            return documentWindow?.isPostIt == false && documentWindow?.attachedSheet == nil
+        }
         if item.action == #selector(closeMainDocument) {
             guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return false }
             return window.attachedSheet == nil && window.styleMask.contains(.closable)
@@ -492,13 +528,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             return (NSDocumentController.shared as? TextDocumentController)?.recentlyClosedFile != nil
         }
         if item.action == #selector(revealFileInFinder) {
-            return (documentWindow?.windowController?.document as? TextDocument)?.fileURL != nil
+            return focusedDocument?.fileURL != nil
         }
         if item.action == #selector(activateListedTab(_:)) { return item.representedObject is DocumentWindow }
         if item.action == #selector(closeSavedTabs(_:)) { return !closableTabs(in: item.tag).isEmpty }
         if item.action == #selector(togglePrismTabs) {
             item.state = documentWindow?.prismTabs != nil ? .on : .off
             return documentWindow?.isPostIt == false && documentWindow?.attachedSheet == nil
+                && documentWindow?.splitWorkspace == nil
                 && documentWindow?.styleMask.contains(.fullScreen) == false && documentWindow?.level == .normal
         }
         if item.action == #selector(detachCurrentTab) {
@@ -565,15 +602,18 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         if item.action == #selector(exportHTML) { return editor?.isMarkdownDocument == true }
         if item.action == #selector(openProject) { return true }
         if item.action == #selector(checkForUpdates) { return !checkingForUpdates }
-        if item.action == #selector(toggleSourceFold) || item.action == #selector(foldAllSourceBlocks) {
+        if [#selector(toggleSourceFold), #selector(foldAllSourceBlocks), #selector(foldSourceLevel(_:))].contains(item.action) {
             return editor?.hasFoldableBlocks == true
         }
-        if item.action == #selector(unfoldAllSourceBlocks) { return editor?.hasFoldedBlocks == true }
+        if [#selector(unfoldAllSourceBlocks), #selector(unfoldSourceLevel(_:))].contains(item.action) {
+            return editor?.hasFoldedBlocks == true
+        }
+        if item.action == #selector(showHiddenSourceLines) { return editor?.hasManuallyHiddenLines == true }
         if item.action == #selector(toggleSourceSplit) {
             item.state = editor?.showsSecondEditor == true ? .on : .off
         }
         if item.action == #selector(toolbar) {
-            item.state = editor?.toolbarPinned == true ? .on : .off
+            item.state = documentWindow?.toolbar?.isVisible == true ? .on : .off
         }
         if item.action == #selector(toggleRedButtonAction) {
             item.state = DocumentWindow.redButtonQuits ? .on : .off
@@ -582,7 +622,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             item.state = VersionHistory.shared.recordingEnabled ? .on : .off
         }
         if item.action == #selector(toggleHistoryExclusion) {
-            guard let file = (editor?.view.window?.windowController?.document as? TextDocument)?.fileURL else { return false }
+            guard let file = editor?.textDocument?.fileURL else { return false }
             item.state = VersionHistory.shared.isExcluded(file) ? .on : .off
         }
         if let action = item.action, markdownCommands.contains(action) { return editor?.isMarkdownDocument == true }
@@ -913,7 +953,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     @objc private func saveCopyWithEncoding(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, let format = EditorEncoding(rawValue: raw),
-              let document = editor?.view.window?.windowController?.document as? TextDocument else { return }
+              let document = editor?.textDocument else { return }
         do {
             let bytes = try format.encode(document.text)
             let picker = NSSavePanel()
@@ -941,7 +981,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         picker.canChooseFiles = false
         picker.canChooseDirectories = true
         picker.allowsMultipleSelection = false
-        picker.directoryURL = (editor?.view.window?.windowController?.document as? TextDocument)?.fileURL?.deletingLastPathComponent()
+        picker.directoryURL = editor?.textDocument?.fileURL?.deletingLastPathComponent()
         picker.begin { [weak self] result in
             guard let self, result == .OK, let url = picker.url?.resolvingSymlinksInPath() else { return }
             self.workspaceFiles?.close()
@@ -953,7 +993,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func saveEditorSession() {
         let ordered = TabComparison.documents(near: editor?.view.window)
         let savedTabs = ordered.compactMap { document in
-            (document.windowControllers.first?.window?.contentViewController as? EditorController)?.captureSessionTab()
+            (document.windowControllers.first?.window as? DocumentWindow)?.ownEditor?.captureSessionTab()
         }
         guard !savedTabs.isEmpty else { NSSound.beep(); return }
         let alert = NSAlert()
@@ -996,7 +1036,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             guard FileManager.default.fileExists(atPath: tab.path) else { missing += 1; advance(); return }
             documents.openDocument(withContentsOf: url, display: true) { document, _, _ in
                 if let window = document?.windowControllers.first?.window,
-                   let controller = window.contentViewController as? EditorController {
+                   let controller = (window as? DocumentWindow)?.ownEditor {
                     controller.restoreSessionTab(tab)
                     if tab.path == session.selectedPath { selected = window }
                 } else { missing += 1 }
@@ -1180,7 +1220,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc private func revealFileInFinder() {
-        guard let url = (documentWindow?.windowController?.document as? TextDocument)?.fileURL else { return }
+        guard let url = focusedDocument?.fileURL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
@@ -1193,7 +1233,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc private func togglePrismTabs() {
-        guard let window = documentWindow, !window.isPostIt, window.attachedSheet == nil,
+        guard let window = documentWindow, !window.isPostIt, window.attachedSheet == nil, window.splitWorkspace == nil,
               !window.styleMask.contains(.fullScreen), window.level == .normal else { return }
         let enabled = window.prismTabs == nil
         UserDefaults.standard.set(enabled, forKey: "PrismSmoothTabs")
@@ -1239,9 +1279,29 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func bottomMode() { editor?.setLayout(3) }
     @objc private func swapPanes() { editor?.swapPanes() }
     @objc private func toggleSourceSplit() { editor?.toggleSecondEditor() }
+    @objc private func toggleWorkspaceSplit() { documentWindow?.toggleWorkspaceSplit() }
+    func refreshWorkspaceFocus() { updateDocumentMenus() }
+
+    @objc func newInWorkspace(_ sender: Any?) {
+        if let split = documentWindow?.splitWorkspace, split.rightHasFocus { split.newDocument() }
+        else { NSDocumentController.shared.newDocument(sender) }
+    }
+
+    @objc func openInWorkspace(_ sender: Any?) {
+        if let split = documentWindow?.splitWorkspace, split.rightHasFocus { split.openFiles() }
+        else { NSDocumentController.shared.openDocument(sender) }
+    }
+
+    @objc func saveInWorkspace(_ sender: Any?) { focusedDocument?.save(sender) }
+    @objc private func saveAsInWorkspace(_ sender: Any?) { focusedDocument?.saveAs(sender) }
+    @objc private func printInWorkspace(_ sender: Any?) { focusedDocument?.printDocument(sender) }
     @objc private func toggleSourceFold() { editor?.toggleCurrentFold() }
     @objc private func foldAllSourceBlocks() { editor?.foldAllBlocks() }
     @objc private func unfoldAllSourceBlocks() { editor?.unfoldAllBlocks() }
+    @objc private func foldSourceLevel(_ item: NSMenuItem) { editor?.setFoldLevel(item.tag, collapsed: true) }
+    @objc private func unfoldSourceLevel(_ item: NSMenuItem) { editor?.setFoldLevel(item.tag, collapsed: false) }
+    @objc private func hideSourceLines() { editor?.hideSourceLines() }
+    @objc private func showHiddenSourceLines() { editor?.showHiddenSourceLines() }
     @objc private func toolbar() { editor?.toggleToolbar() }
     @objc private func lineNumbers() { editor?.toggleLineNumbers() }
     @objc private func goToLine() { editor?.showGoToLine() }
@@ -1275,7 +1335,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func exportHTML() { editor?.exportHTML() }
     @objc private func toggleVersionRecording() { VersionHistory.shared.recordingEnabled.toggle() }
     @objc private func toggleHistoryExclusion() {
-        guard let file = (editor?.view.window?.windowController?.document as? TextDocument)?.fileURL else { return }
+        guard let file = editor?.textDocument?.fileURL else { return }
         VersionHistory.shared.toggleExclusion(file)
     }
     @objc private func templates() { editor?.showTemplates() }

@@ -1,48 +1,6 @@
 import AppKit
 
 extension NSWindow {
-    func installWindowActions() {
-        let button = NSButton(image: NSImage(systemSymbolName: "macwindow", accessibilityDescription: "Управление окном") ?? NSImage(),
-                              target: self, action: #selector(showWindowActions(_:)))
-        button.bezelStyle = .rounded
-        button.showsBorderOnlyWhileMouseInside = true
-        button.toolTip = "Управление окном"
-        button.setAccessibilityLabel("Управление окном")
-        button.setAccessibilityRole(.popUpButton)
-        let accessory = NSTitlebarAccessoryViewController()
-        accessory.layoutAttribute = .right
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 40, height: 26))
-        button.frame = NSRect(x: 3, y: 1, width: 30, height: 24)
-        container.addSubview(button)
-        accessory.view = container
-        addTitlebarAccessoryViewController(accessory)
-    }
-
-    @objc fileprivate func showWindowActions(_ sender: NSButton) {
-        windowActionsMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: -3), in: sender)
-    }
-
-    func windowActionsMenu() -> NSMenu {
-        let menu = NSMenu(title: "Управление окном")
-        let closeTitle: String
-        if self is DocumentWindow {
-            closeTitle = DocumentWindow.redButtonQuits ? "Завершить Prism" : "Закрыть вкладку"
-        } else {
-            closeTitle = "Закрыть окно"
-        }
-        for (title, action) in [
-            ("Свернуть", #selector(miniaturize(_:))),
-            ("Развернуть или восстановить", #selector(toggleWorkspaceZoom(_:))),
-            (styleMask.contains(.fullScreen) ? "Выйти из полноэкранного режима" : "На весь экран", #selector(toggleFullScreen(_:))),
-            (closeTitle, #selector(closeFromWindowActions(_:)))
-        ] {
-            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
-            item.target = self
-            if action == #selector(toggleFullScreen(_:)) { menu.addItem(.separator()) }
-        }
-        return menu
-    }
-
     @objc func toggleWorkspaceZoom(_ sender: Any?) {
         if let document = self as? DocumentWindow {
             document.toggleWorkAreaSize()
@@ -50,52 +8,71 @@ extension NSWindow {
             zoom(sender)
         }
     }
-
-    @objc private func closeFromWindowActions(_ sender: Any?) {
-        if self is DocumentWindow, DocumentWindow.redButtonQuits, let delegate = NSApp.delegate as? ApplicationDelegate {
-            delegate.quitApplication(self)
-        } else if let delegate = NSApp.delegate as? ApplicationDelegate,
-                  windowController?.document is NSDocument {
-            delegate.closeDocument(in: self)
-        } else {
-            performClose(nil)
-        }
-    }
 }
 
 final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     static var redButtonQuits: Bool { !UserDefaults.standard.bool(forKey: "RedButtonClosesTab") }
     var prismTabs: PrismWindowTabs?
+    weak var rightWorkspace: WorkspaceSplit?
+    var ownEditor: EditorController?
+    var splitWorkspace: WorkspaceSplit? { prismTabs?.splitWorkspace }
+    var focusedDocumentWindow: DocumentWindow {
+        if let split = splitWorkspace, split.rightHasFocus, let right = split.selectedRight { return right }
+        return self
+    }
+    var focusedEditor: EditorController? {
+        if let split = splitWorkspace, split.rightHasFocus { return split.selectedRight?.ownEditor }
+        return ownEditor
+    }
+    var workspaceTab: PrismTabStrip.Tab {
+        let document = windowController?.document as? TextDocument
+        let symbol = document?.fileExtension == "sql" ? "cylinder" : document?.isJSON == true ? "curlybraces" : "doc.text"
+        return PrismTabStrip.Tab(id: ObjectIdentifier(self), title: title, symbol: symbol, documentEdited: isDocumentEdited)
+    }
     var workspaceTabs: [NSWindow] { prismTabs?.windows.map { $0 as NSWindow } ?? tabGroup?.windows ?? [self] }
 
-    override var title: String { didSet { prismTabs?.refresh() } }
-    override var isDocumentEdited: Bool { didSet { prismTabs?.refresh() } }
+    override var title: String { didSet { prismTabs?.refresh(); rightWorkspace?.refreshRight() } }
+    override var isDocumentEdited: Bool { didSet { prismTabs?.refresh(); rightWorkspace?.refreshRight() } }
+
+    @objc func toggleWorkspaceSplit() {
+        guard attachedSheet == nil, !isPostIt else { return }
+        if let splitWorkspace { splitWorkspace.disable(); return }
+        setSearchExpanded(false)
+        let wasNative = prismTabs == nil
+        if wasNative { PrismWindowTabs.enable(for: self) }
+        guard let group = prismTabs else { return }
+        let workspace = WorkspaceSplit(primary: group, restoreNativeTabs: wasNative)
+        group.splitWorkspace = workspace
+        workspace.attach(to: self)
+        ownEditor?.focusWorkspaceContent()
+        refreshWorkspaceControls()
+    }
 
     override func makeKeyAndOrderFront(_ sender: Any?) {
-        if let prismTabs { prismTabs.select(self, sender: sender) }
+        if let rightWorkspace { rightWorkspace.selectRight(self, sender: sender) }
+        else if let prismTabs { prismTabs.select(self, sender: sender) }
         else { super.makeKeyAndOrderFront(sender) }
     }
 
     func presentPrismWindow(_ sender: Any?) { super.makeKeyAndOrderFront(sender) }
 
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        let focused = super.makeFirstResponder(responder)
+        if focused, let view = responder as? NSView { splitWorkspace?.focus(view: view) }
+        return focused
+    }
+
     override func close() {
+        rightWorkspace?.removeRight(self)
+        splitWorkspace?.primaryWillClose(self)
         prismTabs?.remove(self)
         super.close()
     }
 
     func refreshPrismTabs() {
-        guard let editor, editor.isViewLoaded else { return }
+        guard let ownEditor, ownEditor.isViewLoaded else { return }
         let members = isPostIt ? [] : (prismTabs?.windows ?? [])
-        let tabs = members.map { window in
-            let document = window.windowController?.document as? TextDocument
-            let symbol: String
-            if document?.fileExtension == "sql" { symbol = "cylinder" }
-            else if document?.isJSON == true { symbol = "curlybraces" }
-            else { symbol = "doc.text" }
-            return PrismTabStrip.Tab(id: ObjectIdentifier(window), title: window.title,
-                                     symbol: symbol, documentEdited: window.isDocumentEdited)
-        }
-        editor.updatePrismTabs(tabs, selected: prismTabs?.selected.map(ObjectIdentifier.init))
+        ownEditor.updatePrismTabs(members.map(\.workspaceTab), selected: prismTabs?.selected.map(ObjectIdentifier.init))
     }
 
     func selectPrismTab(_ id: ObjectIdentifier, modifiers: NSEvent.ModifierFlags) {
@@ -108,7 +85,9 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             TabComparison.shared.select(document, active: current, order: TabComparison.documents(near: self),
                                         range: range, extend: extend)
         } else {
+            splitWorkspace?.focus(right: false)
             prismTabs.select(target)
+            target.ownEditor?.focusWorkspaceContent()
         }
     }
 
@@ -141,7 +120,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     var isStandalone: Bool { workspaceTabs.count == 1 }
 
     var canToggleFloating: Bool {
-        isStandalone && !styleMask.contains(.fullScreen) && attachedSheet == nil
+        isStandalone && splitWorkspace == nil && !styleMask.contains(.fullScreen) && attachedSheet == nil
     }
 
     func toggleAlwaysOnTop() {
@@ -178,7 +157,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     }
 
     override func toggleFullScreen(_ sender: Any?) {
-        if !styleMask.contains(.fullScreen) { detachPrismTab() }
+        if !styleMask.contains(.fullScreen), splitWorkspace == nil { detachPrismTab() }
         if isPostIt { togglePostIt() }
         if pinnedTabbingMode != nil { toggleAlwaysOnTop() }
         super.toggleFullScreen(sender)
@@ -189,15 +168,12 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     private static let search = NSToolbarItem.Identifier("ReadWrite.Search")
     private static let rulers = NSToolbarItem.Identifier("ReadWrite.Rulers")
     private static let outline = NSToolbarItem.Identifier("ReadWrite.Outline")
-    private static let windowActions = NSToolbarItem.Identifier("ReadWrite.WindowActions")
     private static let history = NSToolbarItem.Identifier("ReadWrite.History")
     private static let reload = NSToolbarItem.Identifier("ReadWrite.Reload")
-    private static let sqlHighlighting = NSToolbarItem.Identifier("ReadWrite.SQLHighlighting")
-    private static let sqlCompletion = NSToolbarItem.Identifier("ReadWrite.SQLCompletion")
-    private static let sqlTrial = NSToolbarItem.Identifier("ReadWrite.SQLTrial")
+    private static let workspaceSplit = NSToolbarItem.Identifier("ReadWrite.WorkspaceSplit")
     private static let shortcuts = NSToolbarItem.Identifier("ReadWrite.Shortcuts")
     private enum ClassicCommand: String, CaseIterable {
-        case new, open, save, saveAll, cut, copy, paste, undo, redo, replace, lines, split, diffAdd, diffCompare
+        case new, open, save, saveAll, cut, copy, paste, undo, redo, replace, lines, diffAdd, diffCompare
 
         var label: String {
             switch self {
@@ -212,7 +188,6 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             case .redo: return "Повторить"
             case .replace: return "Найти и заменить"
             case .lines: return "Номера строк"
-            case .split: return "Две панели исходника"
             case .diffAdd: return "Добавить вкладку к Diff"
             case .diffCompare: return "Сравнить выбранные файлы"
             }
@@ -231,7 +206,6 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             case .redo: return "arrow.uturn.forward"
             case .replace: return "arrow.left.arrow.right"
             case .lines: return "list.number"
-            case .split: return "rectangle.split.2x1"
             case .diffAdd: return "plus.square.on.square"
             case .diffCompare: return "doc.text.magnifyingglass"
             }
@@ -259,7 +233,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             case .files: return [.new, .open, .save, .saveAll]
             case .clipboard: return [.cut, .copy, .paste]
             case .history: return [.undo, .redo]
-            case .editor: return [.replace, .lines, .split]
+            case .editor: return [.replace, .lines]
             case .diff: return [.diffAdd, .diffCompare]
             }
         }
@@ -267,30 +241,25 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
 
     private var classicItems: [NSToolbarItem.Identifier] {
         [ClassicGroup.files.identifier, ClassicGroup.clipboard.identifier, ClassicGroup.history.identifier,
-         searchExpanded ? Self.search : Self.find, ClassicGroup.editor.identifier, ClassicGroup.diff.identifier]
-            + (editor?.isMarkdownDocument == true ? [Self.outline] : [])
+         searchExpanded ? Self.search : Self.find, ClassicGroup.editor.identifier, ClassicGroup.diff.identifier,
+         Self.outline, Self.layout, Self.rulers, Self.workspaceSplit, Self.shortcuts]
     }
 
-    private var commandsVisible = false
     private var searchExpanded = false
 
-    private var editor: EditorController? { contentViewController as? EditorController }
-    private var commandItems: [NSToolbarItem.Identifier] {
-        if editor?.isMarkdownDocument == true { return [Self.layout, Self.rulers, Self.shortcuts] }
-        return [Self.shortcuts]
-    }
+    private var editor: EditorController? { focusedEditor }
 
-    var showsEditorCommands: Bool { commandsVisible }
+    var showsEditorCommands: Bool { toolbar?.isVisible == true }
 
     func configureToolbar() {
         registerForDraggedTypes([.fileURL])
-        commandsVisible = editor?.toolbarPinned ?? false
         let toolbar = NSToolbar(identifier: "ReadWrite.ClassicToolbar")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         toolbar.sizeMode = .small
         toolbar.allowsDisplayModeCustomization = false
         self.toolbar = toolbar
+        toolbar.isVisible = UserDefaults.standard.object(forKey: "ToolbarVisible") as? Bool ?? true
         toolbarStyle = .expanded
         titlebarAppearsTransparent = false
         titlebarSeparatorStyle = .line
@@ -311,8 +280,10 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let files = Self.draggedFiles(sender)
         guard !files.isEmpty else { return false }
+        splitWorkspace?.focus(at: sender.draggingLocation)
         makeKeyAndOrderFront(nil)
-        openDroppedFiles(files[...])
+        if let splitWorkspace, splitWorkspace.rightHasFocus { splitWorkspace.open(files[...]) }
+        else { openDroppedFiles(files[...]) }
         return true
     }
 
@@ -333,33 +304,64 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     }
 
     func refreshWorkspaceControls() {
-        let outlineOpen = editor?.showsOutline == true
-        let outlineButton = toolbar?.items.first(where: { $0.itemIdentifier == Self.outline })?.view as? NSButton
-        outlineButton?.state = outlineOpen ? .on : .off
-        outlineButton?.showsBorderOnlyWhileMouseInside = !outlineOpen
-        outlineButton?.isEnabled = editor?.isMarkdownDocument == true
-        let control = toolbar?.items.first(where: { $0.itemIdentifier == Self.layout })?.view as? NSSegmentedControl
-        if let editor { control?.selectedSegment = editor.layout }
-        let ruler = toolbar?.items.first(where: { $0.itemIdentifier == Self.rulers })?.view as? NSButton
-        let rulersOpen = editor?.showsRulers == true
-        ruler?.state = rulersOpen ? .on : .off
-        ruler?.showsBorderOnlyWhileMouseInside = !rulersOpen
-        let sql = toolbar?.items.first(where: { $0.itemIdentifier == Self.sqlHighlighting })?.view as? NSButton
-        sql?.state = editor?.syntaxHighlightingEnabled == true ? .on : .off
-        let reload = toolbar?.items.first(where: { $0.itemIdentifier == Self.reload })?.view as? NSButton
-        reload?.isEnabled = editor?.hasFileOnDisk == true
+        let markdown = editor?.isMarkdownDocument == true
+        for item in toolbar?.items ?? [] {
+            switch item.itemIdentifier {
+            case Self.outline, Self.rulers:
+                let button = item.view as? NSButton
+                item.target = editor
+                button?.target = editor
+                item.menuFormRepresentation?.target = editor
+                let visible = item.itemIdentifier == Self.outline ? editor?.showsOutline : editor?.showsRulers
+                let active = markdown && visible == true
+                button?.state = active ? .on : .off
+                button?.showsBorderOnlyWhileMouseInside = !active
+                item.isEnabled = markdown
+                button?.isEnabled = markdown
+                item.menuFormRepresentation?.isEnabled = markdown
+            case Self.layout:
+                let control = item.view as? NSSegmentedControl
+                control?.target = editor
+                item.menuFormRepresentation?.submenu?.items.forEach { $0.target = editor }
+                control?.selectedSegment = markdown ? (editor?.layout ?? 1) : 1
+                for index in EditorController.layoutNames.indices {
+                    control?.setEnabled(markdown || index == 1, forSegment: index)
+                    let option = item.menuFormRepresentation?.submenu?.items.first { $0.tag == index }
+                    option?.isEnabled = markdown || index == 1
+                    option?.state = index == control?.selectedSegment ? .on : .off
+                }
+            case Self.history, Self.reload, Self.find:
+                item.target = editor
+                (item.view as? NSButton)?.target = editor
+                item.menuFormRepresentation?.target = editor
+                let available = item.itemIdentifier == Self.reload ? editor?.hasFileOnDisk == true : editor != nil
+                item.isEnabled = available
+                (item.view as? NSButton)?.isEnabled = available
+                item.menuFormRepresentation?.isEnabled = available
+            case Self.search:
+                if let search = editor?.search, let control = item as? NSSearchToolbarItem, control.searchField !== search {
+                    control.searchField = search
+                }
+            case Self.workspaceSplit:
+                let button = item.view as? NSButton
+                button?.state = splitWorkspace != nil ? .on : .off
+                button?.showsBorderOnlyWhileMouseInside = splitWorkspace == nil
+                item.isEnabled = !isPostIt
+                button?.isEnabled = !isPostIt
+            default:
+                break
+            }
+        }
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         ClassicGroup.allCases.map(\.identifier)
             + [.flexibleSpace, Self.layout, Self.find, Self.search, Self.outline, Self.rulers, Self.history, Self.shortcuts,
-               Self.appearance, Self.reload, Self.sqlHighlighting, Self.sqlCompletion, Self.sqlTrial, Self.windowActions]
+               Self.appearance, Self.reload, Self.workspaceSplit]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        let sql = editor?.isSQLDocument == true ? [Self.sqlCompletion, Self.sqlTrial, Self.sqlHighlighting] : []
-        return classicItems + (commandsVisible ? commandItems : []) + [.flexibleSpace] + sql
-            + [Self.reload, Self.history, Self.appearance, Self.windowActions]
+        classicItems + [.flexibleSpace, Self.reload, Self.history, Self.appearance]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier,
@@ -371,12 +373,6 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         }
         let symbol: String
         switch identifier {
-        case Self.windowActions:
-            item.label = "Управление окном"
-            item.toolTip = "Управление окном"
-            item.target = self
-            item.action = #selector(showWindowActions(_:))
-            symbol = "macwindow"
         case Self.appearance:
             item.label = "Настройки"
             item.toolTip = "Настройки Prism (⌘,)"
@@ -402,27 +398,13 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             item.target = editor
             item.action = #selector(EditorController.toggleRulers)
             symbol = "ruler"
-        case Self.sqlHighlighting:
-            item.label = "Подсветка SQL"
-            item.toolTip = "Подсветка SQL (⌘⇧L)"
-            item.target = editor
-            item.action = #selector(EditorController.toggleHighlighting)
+        case Self.workspaceSplit:
+            item.label = "Разделить рабочую область"
+            item.toolTip = "Разделить рабочую область между двумя разными файлами"
+            item.target = self
+            item.action = #selector(workspaceSplitFromToolbar(_:))
             item.visibilityPriority = .high
-            symbol = "paintbrush.pointed"
-        case Self.sqlCompletion:
-            item.label = "Дополнить SQL"
-            item.toolTip = "Дополнить ключевое слово SQL (⌘⇧K)"
-            item.target = editor
-            item.action = #selector(EditorController.showSQLCompletions)
-            item.visibilityPriority = .high
-            symbol = "text.badge.plus"
-        case Self.sqlTrial:
-            item.label = "Пробный запуск SQL"
-            item.toolTip = "Пробный запуск в SQLite (⌘⇧R)"
-            item.target = editor
-            item.action = #selector(EditorController.runSQLTrial)
-            item.visibilityPriority = .high
-            symbol = "play.circle"
+            symbol = "rectangle.split.2x1"
         case Self.reload:
             item.label = "Обновить с диска"
             item.toolTip = "Обновить с диска (⌘⌥R)"
@@ -459,9 +441,20 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
                 action: #selector(EditorController.selectLayout(_:))
             )
             control.segmentStyle = .rounded
+            let alternatives = NSMenu(title: "Режим просмотра")
+            alternatives.autoenablesItems = false
             for (index, label) in EditorController.layoutNames.enumerated() {
+                let allowed = editor.isMarkdownDocument || index == 1
                 control.setWidth(29, forSegment: index)
                 control.setToolTip("\(label) (⌘\(index + 1))", forSegment: index)
+                control.setEnabled(allowed, forSegment: index)
+                let option = alternatives.addItem(withTitle: label, action: #selector(selectLayoutFromToolbar(_:)),
+                                                  keyEquivalent: "")
+                option.target = self
+                option.tag = index
+                option.image = images[index]
+                option.isEnabled = allowed
+                option.state = index == editor.layout ? .on : .off
             }
             control.selectedSegment = editor.layout
             control.setAccessibilityLabel("Режим просмотра")
@@ -469,6 +462,9 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             item.label = "Режим просмотра"
             item.toolTip = "Режим просмотра (⌘1–⌘4)"
             item.view = control
+            let fallback = NSMenuItem(title: item.label, action: nil, keyEquivalent: "")
+            fallback.submenu = alternatives
+            item.menuFormRepresentation = fallback
             return item
         default:
             return nil
@@ -476,27 +472,26 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         guard let target = item.target, let action = item.action else { return item }
         let button = titleBarButton(item.label, symbol: symbol, help: item.toolTip ?? item.label,
                                     target: target, action: action)
-        if identifier == Self.reload { button.isEnabled = editor?.hasFileOnDisk == true }
+        if identifier == Self.reload || identifier == Self.rulers || identifier == Self.outline {
+            // Fixed positions, with availability refreshed when the selected document changes.
+            item.autovalidates = false
+            let available = identifier == Self.reload ? editor?.hasFileOnDisk == true : editor?.isMarkdownDocument == true
+            item.isEnabled = available
+            button.isEnabled = available
+        }
+        if identifier == Self.workspaceSplit { button.setButtonType(.pushOnPushOff) }
         if identifier == Self.rulers || identifier == Self.outline {
             button.setButtonType(.pushOnPushOff)
             let active = identifier == Self.outline ? editor?.showsOutline : editor?.showsRulers
             button.state = active == true ? .on : .off
             button.showsBorderOnlyWhileMouseInside = button.state != .on
         }
-        if identifier == Self.sqlHighlighting {
-            button.setButtonType(.pushOnPushOff)
-            button.state = editor?.syntaxHighlightingEnabled == true ? .on : .off
-        }
         item.view = button
         item.paletteLabel = item.label
         let fallback = NSMenuItem(title: item.label, action: action, keyEquivalent: "")
         fallback.target = target
         fallback.toolTip = item.toolTip
-        if identifier == Self.windowActions {
-            button.setAccessibilityRole(.popUpButton)
-            fallback.submenu = windowActionsMenu()
-            fallback.action = nil
-        }
+        fallback.isEnabled = item.isEnabled
         item.menuFormRepresentation = fallback
         return item
     }
@@ -513,9 +508,9 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
                                         target: self, action: #selector(runClassicToolbarCommand(_:)))
             button.frame = NSRect(x: CGFloat(index) * (buttonSize + spacing), y: 0, width: buttonSize, height: buttonSize)
             button.identifier = NSUserInterfaceItemIdentifier(command.rawValue)
-            if [.lines, .split].contains(command) {
+            if command == .lines {
                 button.setButtonType(.pushOnPushOff)
-                button.state = (command == .lines ? editor?.showsLineNumbers : editor?.showsSecondEditor) == true ? .on : .off
+                button.state = editor?.showsLineNumbers == true ? .on : .off
             }
             view.addSubview(button)
             let overflow = NSMenuItem(title: command.label, action: #selector(runClassicToolbarCommand(_:)), keyEquivalent: "")
@@ -546,34 +541,32 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         guard let raw, let command = ClassicCommand(rawValue: raw) else { return }
         let documents = NSDocumentController.shared
         switch command {
-        case .new: documents.newDocument(sender)
-        case .open: documents.openDocument(sender)
-        case .save: (windowController?.document as? NSDocument)?.save(sender)
+        case .new: (NSApp.delegate as? ApplicationDelegate)?.newInWorkspace(sender)
+        case .open: (NSApp.delegate as? ApplicationDelegate)?.openInWorkspace(sender)
+        case .save: (NSApp.delegate as? ApplicationDelegate)?.saveInWorkspace(sender)
         case .saveAll: documents.saveAllDocuments(sender)
         case .replace: editor?.showFindReplace()
         case .lines: editor?.toggleLineNumbers()
-        case .split: editor?.toggleSecondEditor()
         case .diffAdd: editor?.markTabForComparison()
         case .diffCompare: editor?.compareSelectedDocuments()
-        case .undo: undoManager?.undo()
-        case .redo: undoManager?.redo()
+        case .undo: editor?.sourceUndoManager.undo()
+        case .redo: editor?.sourceUndoManager.redo()
         case .cut, .copy, .paste:
             let action = command == .cut ? #selector(NSText.cut(_:))
                 : command == .copy ? #selector(NSText.copy(_:)) : #selector(NSText.paste(_:))
             NSApp.sendAction(action, to: nil, from: sender)
         }
-        refreshClassicToggles()
+        refreshLineNumbersToolbar()
     }
 
-    func refreshClassicToggles() {
+    func refreshLineNumbersToolbar() {
         let item = toolbar?.items.first { $0.itemIdentifier == ClassicGroup.editor.identifier }
-        for command in [ClassicCommand.lines, .split] {
-            let active = command == .lines ? editor?.showsLineNumbers : editor?.showsSecondEditor
-            let buttons = item?.view?.subviews.compactMap { $0 as? NSButton } ?? []
-            buttons.first { $0.identifier?.rawValue == command.rawValue }?.state = active == true ? .on : .off
-            let options = item?.menuFormRepresentation?.submenu?.items ?? []
-            options.first { ($0.representedObject as? String) == command.rawValue }?.state = active == true ? .on : .off
-        }
+        let id = ClassicCommand.lines.rawValue
+        let state: NSControl.StateValue = editor?.showsLineNumbers == true ? .on : .off
+        let buttons = item?.view?.subviews.compactMap { $0 as? NSButton } ?? []
+        buttons.first { $0.identifier?.rawValue == id }?.state = state
+        let options = item?.menuFormRepresentation?.submenu?.items ?? []
+        options.first { ($0.representedObject as? String) == id }?.state = state
     }
 
     func refreshComparisonToolbar() {
@@ -581,8 +574,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         let selection = TabComparison.shared.selection.chosen
         let count = selection.count
         let limit = ComparisonSelection.maximum
-        let document = windowController?.document as? TextDocument
-        let added = document.map { selection.contains(ObjectIdentifier($0)) } ?? false
+        let added = editor?.textDocument.map { selection.contains(ObjectIdentifier($0)) } ?? false
         let tips: [ClassicCommand: String] = [
             .diffAdd: added ? "Вкладка уже в Diff (\(count)/\(limit))"
                 : count == limit ? "В Diff уже \(limit) файлов. Снимите отметку с одного, чтобы добавить новый."
@@ -621,26 +613,14 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         return button
     }
 
-    func updateToolbarHover(at point: NSPoint) {
-        let overHeader = point.x >= 0 && point.x <= frame.width
-            && point.y >= contentLayoutRect.maxY - 12 && point.y <= frame.height
-        setCommandsVisible(overHeader || editor?.toolbarPinned == true || searchExpanded)
+    @objc private func workspaceSplitFromToolbar(_ sender: Any?) { toggleWorkspaceSplit() }
+
+    @objc private func selectLayoutFromToolbar(_ sender: NSMenuItem) {
+        editor?.setLayout(sender.tag)
+        refreshWorkspaceControls()
     }
 
-    func setCommandsVisible(_ visible: Bool) {
-        guard let toolbar, visible != commandsVisible else { return }
-        commandsVisible = visible
-        if visible {
-            let at = toolbar.items.firstIndex(where: { $0.itemIdentifier == .flexibleSpace }) ?? toolbar.items.count
-            for (offset, identifier) in commandItems.enumerated() {
-                toolbar.insertItem(withItemIdentifier: identifier, at: at + offset)
-            }
-        } else {
-            for index in toolbar.items.indices.reversed() where commandItems.contains(toolbar.items[index].itemIdentifier) {
-                toolbar.removeItem(at: index)
-            }
-        }
-    }
+    func setCommandsVisible(_ visible: Bool) { toolbar?.isVisible = visible }
 
     func setSearchExpanded(_ active: Bool) {
         guard let toolbar, active != searchExpanded else { return }
@@ -651,13 +631,17 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         toolbar.insertItem(withItemIdentifier: active ? Self.search : Self.find, at: index)
         if active {
             (toolbar.items[index] as? NSSearchToolbarItem)?.beginSearchInteraction()
-        } else {
-            updateToolbarHover(at: mouseLocationOutsideOfEventStream)
         }
     }
 
     override func sendEvent(_ event: NSEvent) {
         if attachedSheet == nil {
+            if event.type == .leftMouseDown { splitWorkspace?.focus(at: event.locationInWindow) }
+            if let splitWorkspace, splitWorkspace.rightHasFocus, event.type == .keyDown, event.keyCode == 48,
+               event.modifierFlags.intersection([.control, .command, .option]) == .control {
+                splitWorkspace.cycleRight(previous: event.modifierFlags.contains(.shift))
+                return
+            }
             if let prismTabs, event.type == .keyDown, event.keyCode == 48,
                event.modifierFlags.intersection([.control, .command, .option]) == .control {
                 prismTabs.cycle(from: self, previous: event.modifierFlags.contains(.shift))
@@ -673,7 +657,6 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
                 return
             }
         }
-        if event.type == .mouseMoved { updateToolbarHover(at: event.locationInWindow) }
         if event.type == .leftMouseDown, event.clickCount == 2, isTitleBar(event.locationInWindow),
            !styleMask.contains(.fullScreen) {
             toggleWorkAreaSize()
@@ -776,10 +759,59 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
 
 final class DocumentEditor: NSTextView {
     var onSourceClick: (() -> Void)?
+    var sourceLineIsHidden: ((Int) -> Bool)?
+    private var columnAnchor: ColumnSelection.Position?
+    private var columnLines: LineIndex?
 
     override func mouseDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.option, .shift, .control, .command])
+        if modifiers == .option, event.clickCount == 1, let window, window.makeFirstResponder(self) {
+            let lines = LineIndex(string)
+            columnLines = lines
+            let point = convert(event.locationInWindow, from: nil)
+            columnAnchor = columnPosition(at: point, lines: lines)
+            updateColumnSelection(at: point)
+            return
+        }
         super.mouseDown(with: event)
         onSourceClick?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard columnAnchor != nil else { super.mouseDragged(with: event); return }
+        autoscroll(with: event)
+        updateColumnSelection(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard columnAnchor != nil else { super.mouseUp(with: event); return }
+        updateColumnSelection(at: convert(event.locationInWindow, from: nil))
+        columnAnchor = nil
+        columnLines = nil
+        onSourceClick?()
+    }
+
+    private func columnPosition(at point: NSPoint, lines: LineIndex) -> ColumnSelection.Position {
+        let source = string as NSString
+        let offset = characterIndexForInsertion(at: point)
+        var position = ColumnSelection.position(at: offset, in: lines, source: source, tabWidth: SourceTabWidth.value)
+        let line = SourceLine(position.row, in: lines, source: source)
+        let bodyEnd = line.range.location + line.content.utf16.count
+        // At the end of short lines, keep the pointer's horizontal column instead of narrowing the rectangle.
+        if offset == bodyEnd, let font, let textContainer {
+            let cell = ("0" as NSString).size(withAttributes: [.font: font]).width
+            let x = point.x - textContainerOrigin.x - textContainer.lineFragmentPadding
+            if cell > 0 { position.column = max(position.column, Int(max(0, x / cell).rounded())) }
+        }
+        return position
+    }
+
+    private func updateColumnSelection(at point: NSPoint) {
+        guard let anchor = columnAnchor, let lines = columnLines, lines.length == (string as NSString).length else { return }
+        let target = columnPosition(at: point, lines: lines)
+        let ranges = ColumnSelection.ranges(from: anchor, to: target, in: lines, source: string as NSString,
+                                            tabWidth: SourceTabWidth.value) { sourceLineIsHidden?($0) != true }
+        if !ranges.isEmpty { selectedRanges = ranges.map(NSValue.init(range:)) }
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {

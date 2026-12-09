@@ -93,6 +93,7 @@ final class SourceFolding: NSObject, NSLayoutManagerDelegate {
     private(set) var regions: [Int: SourceFold] = [:]
     private(set) var collapsed: [Int: SourceFold] = [:]
     private(set) var hidden: [NSRange] = []
+    private(set) var manuallyHidden: [NSRange] = []
 
     var markers: [Int: Bool] {
         regions.merging(collapsed, uniquingKeysWith: { $1 }).mapValues { collapsed[$0.header] != nil }
@@ -118,14 +119,38 @@ final class SourceFolding: NSObject, NSLayoutManagerDelegate {
 
     func reset(keepingMarkers: Bool = false) -> NSRange? {
         if !keepingMarkers { regions.removeAll() }
-        return updateCollapsed([:])
+        return updateCollapsed([:], manual: keepingMarkers ? manuallyHidden : [])
     }
+
+    func hideLines(_ range: NSRange) -> NSRange? {
+        guard range.length > 0 else { return nil }
+        return updateCollapsed(collapsed, manual: Self.merged(manuallyHidden + [range]))
+    }
+
+    func showHiddenLines() -> NSRange? { updateCollapsed(collapsed, manual: []) }
 
     func collapseAll() -> NSRange? { updateCollapsed(regions) }
 
+    func setLevel(_ level: Int, collapsed: Bool) -> NSRange? {
+        var next = self.collapsed
+        var parents: [SourceFold] = []
+        for fold in regions.values.sorted(by: { $0.header < $1.header }) {
+            while let parent = parents.last,
+                  !NSLocationInRange(fold.header, parent.body) || NSMaxRange(fold.body) > NSMaxRange(parent.body) {
+                parents.removeLast()
+            }
+            parents.append(fold)
+            guard parents.count == level else { continue }
+            if collapsed { next[fold.header] = fold }
+            else { next.removeValue(forKey: fold.header) }
+        }
+        return updateCollapsed(next)
+    }
+
     func reveal(_ offset: Int) -> NSRange? {
         guard contains(offset) else { return nil }
-        return updateCollapsed(collapsed.filter { !NSLocationInRange(offset, $0.value.body) })
+        return updateCollapsed(collapsed.filter { !NSLocationInRange(offset, $0.value.body) },
+                               manual: manuallyHidden.filter { !NSLocationInRange(offset, $0) })
     }
 
     func closest(at offset: Int, line: Int) -> SourceFold? {
@@ -151,7 +176,12 @@ final class SourceFolding: NSObject, NSLayoutManagerDelegate {
             return adjusted
         }
         regions = adjust(regions, allowBodyEdit: true)
-        return updateCollapsed(adjust(collapsed, allowBodyEdit: false))
+        // When an edit touches hidden lines or their boundaries, show them rather than hiding a changed paragraph.
+        let manual = manuallyHidden.compactMap { body -> NSRange? in
+            if end < body.location { return NSRange(location: body.location + delta, length: body.length) }
+            return range.location > NSMaxRange(body) ? body : nil
+        }
+        return updateCollapsed(adjust(collapsed, allowBodyEdit: false), manual: manual)
     }
 
     func contains(_ offset: Int) -> Bool {
@@ -169,18 +199,25 @@ final class SourceFolding: NSObject, NSLayoutManagerDelegate {
         return lower
     }
 
-    private func updateCollapsed(_ next: [Int: SourceFold]) -> NSRange? {
-        guard collapsed != next else { return nil }
-        let previous = hidden
-        collapsed = next
-        hidden = []
-        for body in next.values.map(\.body).sorted(by: { $0.location < $1.location }) {
-            if let last = hidden.last, body.location <= NSMaxRange(last) {
-                hidden[hidden.count - 1] = NSUnionRange(last, body)
+    private static func merged(_ ranges: [NSRange]) -> [NSRange] {
+        var result: [NSRange] = []
+        for body in ranges.sorted(by: { $0.location < $1.location }) {
+            if let last = result.last, body.location <= NSMaxRange(last) {
+                result[result.count - 1] = NSUnionRange(last, body)
             } else {
-                hidden.append(body)
+                result.append(body)
             }
         }
+        return result
+    }
+
+    private func updateCollapsed(_ next: [Int: SourceFold], manual: [NSRange]? = nil) -> NSRange? {
+        let manual = manual ?? manuallyHidden
+        guard collapsed != next || manuallyHidden != manual else { return nil }
+        let previous = hidden
+        collapsed = next
+        manuallyHidden = manual
+        hidden = Self.merged(next.values.map(\.body) + manual)
         let changed = Set(previous.map(NSValue.init(range:))).symmetricDifference(hidden.map(NSValue.init(range:)))
         return changed.map(\.rangeValue).reduce(nil as NSRange?) { current, value in
             current.map { NSUnionRange($0, value) } ?? value

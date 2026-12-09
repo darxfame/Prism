@@ -23,7 +23,6 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     private let outlinePane = DocumentOutline()
     private var outlineInset: NSLayoutConstraint?
     private var outlineVisible = UserDefaults.standard.bool(forKey: "OutlineVisible")
-    private(set) var toolbarPinned = UserDefaults.standard.bool(forKey: "ToolbarPinned")
     private let editingUndo = UndoManager()
     private var macro = EditorMacro()
     private var recordingMacro = false
@@ -61,6 +60,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     private var foldEditInvalidation: NSRange?
     var hasFoldableBlocks: Bool { !folding.regions.isEmpty || !folding.collapsed.isEmpty }
     var hasFoldedBlocks: Bool { !folding.collapsed.isEmpty }
+    var hasManuallyHiddenLines: Bool { !folding.manuallyHidden.isEmpty }
     private var brackets: BracketCheck?
     private var bracketHighlights: [Int] = []
     private var zoom: CGFloat = 1
@@ -104,10 +104,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         background.onPointer = { [weak self] position in
             if let position { self?.updateSwapButton(pointer: position) }
             else { self?.swapButton?.isHidden = true }
-            if let self, let window = self.view.window as? DocumentWindow {
-                let point = position.map { self.view.convert($0, to: nil) } ?? window.mouseLocationOutsideOfEventStream
-                window.updateToolbarHover(at: point)
-            }
+
         }
         background.onAppearance = { [weak self] in self?.updatePalette() }
         configureEditor()
@@ -231,12 +228,15 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         NotificationCenter.default.addObserver(self, selector: #selector(updatePalette), name: ThemePalette.didChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(applyLineNumbersPreference),
                                                name: SourceLineNumbersPreference.didChange, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(applyTabWidth),
+                                               name: SourceTabWidth.didChange, object: nil)
     }
 
     private func configureEditor() {
         primaryEditor.textContainer?.replaceLayoutManager(FoldingLayoutManager(folding: folding))
         editor.registerForDraggedTypes(editor.registeredDraggedTypes + [.fileURL])
         editor.delegate = self
+        (primaryEditor as? DocumentEditor)?.sourceLineIsHidden = { [weak self] in self?.folding.contains($0) == true }
         if isJSONDocument {
             (editor as? DocumentEditor)?.onSourceClick = { [weak self] in self?.syncJSONTreeToCaret() }
         }
@@ -312,6 +312,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         _ = folding.reset()
         foldEditInvalidation = nil
         editor.string = text
+        applyTabWidth()
         refreshSourceLines(text)
         indexBrackets(in: text)
         if preservingSelection {
@@ -340,7 +341,6 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         if showsSecondEditor {
             removeSecondEditor()
             applyLayout()
-            (view.window as? DocumentWindow)?.refreshClassicToggles()
             return
         }
         guard let storage = primaryEditor.textStorage else { return }
@@ -376,17 +376,18 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         text.isAutomaticTextCompletionEnabled = isSQLDocument
         text.isEditable = primaryEditor.isEditable
         text.delegate = self
+        text.sourceLineIsHidden = { [weak self] in self?.folding.contains($0) == true }
         text.setSelectedRange(primaryEditor.selectedRange())
         text.setAccessibilityLabel("Вторая панель исходника")
         mirror.documentView = text
         mirror.verticalRulerView = EditorLineNumbers(scrollView: mirror, client: text)
         mirror.hasVerticalRuler = true
         secondSource = mirror
+        applyTabWidth()
         refreshSourceGutter()
         applyLayout()
         text.scrollRangeToVisible(text.selectedRange())
         applyHighlighting()
-        (view.window as? DocumentWindow)?.refreshClassicToggles()
     }
 
     private func removeSecondEditor() {
@@ -503,16 +504,14 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
                 macro.start(at: affectedCharRange.location)
                 NSSound.beep()
             }
-            let end = NSMaxRange(affectedCharRange)
             let delta = replacementString.utf16.count - affectedCharRange.length
             if let changed = folding.prepareEdit(affectedCharRange, delta: delta) {
                 foldEditInvalidation = foldEditInvalidation.map { NSUnionRange($0, changed) } ?? changed
             }
-            bookmarks = Set(bookmarks.compactMap { offset in
-                if offset < affectedCharRange.location { return offset }
-                if offset >= end { return offset + delta }
-                return nil
-            })
+            if !bookmarks.isEmpty {
+                bookmarks = LineBookmarks.afterEdit(bookmarks, range: affectedCharRange,
+                                                    replacement: replacementString, lines: lines)
+            }
         }
         return true
     }
@@ -598,6 +597,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     private func refreshFoldLayout(_ range: NSRange?) {
         invalidateFoldLayout(range)
         refreshSourceGutter()
+        updateSourceStatus()
         if range != nil { scheduleAlignment() }
     }
 
@@ -615,12 +615,42 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
 
     func foldAllBlocks() {
         showSourceForFolding()
-        let changed = folding.collapseAll()
+        applyFoldVisibility(folding.collapseAll())
+    }
+
+    func setFoldLevel(_ level: Int, collapsed: Bool) {
+        showSourceForFolding()
+        let changed = folding.setLevel(level, collapsed: collapsed)
+        if collapsed { applyFoldVisibility(changed) }
+        else { refreshFoldLayout(changed) }
+    }
+
+    func hideSourceLines() {
+        showSourceForFolding()
+        let selection = editor.selectedRange()
+        let first = max(1, lines.line(containing: selection.location))
+        let end = selection.length == 0 ? selection.location : NSMaxRange(selection) - 1
+        let last = min(lines.starts.count - 2, lines.line(containing: end))
+        guard first <= last else { return }
+        let range = NSRange(location: lines.starts[first], length: lines.starts[last + 1] - lines.starts[first])
+        // A selection may begin on the first (always visible) line and extend into hidden text.
+        for text in sourceEditors where text.selectedRanges.contains(where: {
+            NSIntersectionRange($0.rangeValue, range).length > 0
+        }) {
+            text.setSelectedRange(NSRange(location: text.selectedRange().location, length: 0))
+        }
+        applyFoldVisibility(folding.hideLines(range))
+    }
+
+    func showHiddenSourceLines() { refreshFoldLayout(folding.showHiddenLines()) }
+
+    private func applyFoldVisibility(_ changed: NSRange?) {
         for text in sourceEditors {
             let caret = text.selectedRange().location
-            if let containing = folding.collapsed.values.filter({ NSLocationInRange(caret, $0.body) })
-                .min(by: { $0.header < $1.header }) {
-                text.setSelectedRange(NSRange(location: containing.header, length: 0))
+            let index = folding.firstRange(endingAfter: caret)
+            if folding.hidden.indices.contains(index), NSLocationInRange(caret, folding.hidden[index]) {
+                let previous = max(0, folding.hidden[index].location - 1)
+                text.setSelectedRange(NSRange(location: lines.starts[lines.line(containing: previous)], length: 0))
             }
         }
         refreshFoldLayout(changed)
@@ -1041,10 +1071,16 @@ extension EditorController {
         editor.scrollRangeToVisible(insertion.field)
     }
 
+    var textDocument: TextDocument? { document }
+    var sourceUndoManager: UndoManager { editingUndo }
+
+    func focusWorkspaceContent() {
+        view.window?.makeFirstResponder(layout == 0 ? preview.webView : editor)
+    }
+
     func setLayout(_ selected: Int) {
         guard Self.layoutNames.indices.contains(selected), selected == 1 || isMarkdownDocument else { return }
         if showsSecondEditor { removeSecondEditor() }
-        (view.window as? DocumentWindow)?.refreshClassicToggles()
         layout = selected
         (view.window as? DocumentWindow)?.refreshWorkspaceControls()
         if document?.isMarkdown == true { UserDefaults.standard.set(layout, forKey: "MarkdownLayout") }
@@ -1057,7 +1093,6 @@ extension EditorController {
         defaults.set(editorOnRight, forKey: "EditorOnRight")
         defaults.set(outlineVisible, forKey: "OutlineVisible")
         defaults.set(previewPane.showsRulers, forKey: "ShowPreviewRulers")
-        defaults.set(toolbarPinned, forKey: "ToolbarPinned")
     }
 
     @objc func swapPanes() {
@@ -1073,14 +1108,16 @@ extension EditorController {
     }
 
     @objc func toggleToolbar() {
-        toolbarPinned.toggle()
-        UserDefaults.standard.set(toolbarPinned, forKey: "ToolbarPinned")
-        (view.window as? DocumentWindow)?.setCommandsVisible(toolbarPinned)
+        guard let window = view.window as? DocumentWindow, !window.isPostIt else { return }
+        let visible = window.toolbar?.isVisible != true
+        UserDefaults.standard.set(visible, forKey: "ToolbarVisible")
+        window.setCommandsVisible(visible)
     }
 
     @objc func startFind() {
-        if compactPresentation { showFindReplace() }
-        else { (view.window as? DocumentWindow)?.setSearchExpanded(true) }
+        let window = view.window as? DocumentWindow
+        if compactPresentation || window?.splitWorkspace != nil || window?.toolbar?.isVisible == false { showFindReplace() }
+        else { window?.setSearchExpanded(true) }
     }
 
     func updatePrismTabs(_ tabs: [PrismTabStrip.Tab], selected: ObjectIdentifier?) {
@@ -1203,6 +1240,7 @@ extension EditorController {
     }
 
     func toggleSourceTask(at event: NSEvent) -> Bool {
+        guard !event.modifierFlags.contains(.option) else { return false }
         guard layout != 0, document?.isMarkdown == true, let window = view.window, event.window === window,
               event.clickCount == 1, event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
               source.contentView.convert(source.contentView.bounds, to: nil).contains(event.locationInWindow),
@@ -1271,7 +1309,20 @@ extension EditorController {
 
     @objc private func applyLineNumbersPreference() {
         refreshSourceGutter()
-        (view.window as? DocumentWindow)?.refreshClassicToggles()
+        (view.window as? DocumentWindow)?.refreshLineNumbersToolbar()
+        scheduleAlignment()
+    }
+
+    @objc private func applyTabWidth() {
+        guard let font = primaryEditor.font else { return }
+        let style = SourceTabWidth.paragraphStyle(font: font)
+        for text in sourceEditors {
+            text.defaultParagraphStyle = style
+            text.typingAttributes[.paragraphStyle] = style
+        }
+        if let storage = primaryEditor.textStorage, storage.length > 0 {
+            storage.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: storage.length))
+        }
         scheduleAlignment()
     }
 
@@ -1308,6 +1359,7 @@ extension EditorController {
         let mode = (recordingMacro ? "  |  Запись макроса" : "") + (followsFile ? "  |  Наблюдение" : "")
             + (isSourceReadOnly ? "  |  Только чтение" : "")
             + (bookmarks.contains(lines.starts[line]) ? "  |  Закладка" : "")
+            + (hasManuallyHiddenLines ? "  |  Есть скрытые строки" : "")
         status.stringValue = "Стр. \(line + 1), стлб. \(column)  |  Строк: \(lines.starts.count)  |  \(lines.ending)  |  \(encoding)  |  \(kind.isEmpty ? "Текст" : kind)" + mode
     }
 
@@ -1588,29 +1640,17 @@ extension EditorController {
     }
 
     func selectColumn() {
-        let range = editor.selectedRange()
-        let first = lines.line(containing: range.location)
-        let last = lines.line(containing: NSMaxRange(range))
-        guard first != last, last - first < 128 else { NSSound.beep(); return }
-        let sourceText = editor.string as NSString
-        let firstPosition = range.location - lines.starts[first]
-        let lastPosition = NSMaxRange(range) - lines.starts[last]
-        let left = min(firstPosition, lastPosition)
-        let right = max(firstPosition, lastPosition)
-        var column: [NSValue] = []
-        for line in first...last {
-            let start = lines.starts[line]
-            var end = lines.starts.indices.contains(line + 1) ? lines.starts[line + 1] : sourceText.length
-            while end > start && [10, 13].contains(sourceText.character(at: end - 1)) { end -= 1 }
-            func align(_ offset: Int) -> Int {
-                let position = min(end, start + offset)
-                return position == end ? position : sourceText.rangeOfComposedCharacterSequence(at: position).location
-            }
-            let a = align(left)
-            let b = align(right)
-            column.append(NSValue(range: NSRange(location: a, length: b - a)))
+        let selection = editor.selectedRange()
+        let source = editor.string as NSString
+        let width = SourceTabWidth.value
+        let from = ColumnSelection.position(at: selection.location, in: lines, source: source, tabWidth: width)
+        let to = ColumnSelection.position(at: NSMaxRange(selection), in: lines, source: source, tabWidth: width)
+        guard from.row != to.row, abs(to.row - from.row) < ColumnSelection.maximumRows else { NSSound.beep(); return }
+        let ranges = ColumnSelection.ranges(from: from, to: to, in: lines, source: source, tabWidth: width) {
+            !folding.contains($0)
         }
-        editor.selectedRanges = column
+        guard !ranges.isEmpty else { return }
+        editor.selectedRanges = ranges.map(NSValue.init(range:))
     }
 
     func showColumnEditor() {
@@ -1705,9 +1745,9 @@ extension EditorController {
         let first = lines.line(containing: selection.location)
         let last = selection.length == 0 ? lines.starts.count - 1
             : lines.line(containing: NSMaxRange(selection) - 1)
-        let tabWidth = 4
+        let tabWidth = SourceTabWidth.value
         func advance(_ position: Int, by character: Character) -> Int {
-            character == "\t" ? position + tabWidth - position % tabWidth : position + 1
+            SourceTabWidth.advance(position, by: character, width: tabWidth)
         }
         let changes: [(NSRange, String)]
         if selections.count > 1 {
@@ -1830,8 +1870,10 @@ extension EditorController {
         guard editor.isEditable else { return }
         let selection = editor.selectedRange()
         let breaks = command == .split ? visualLineBreaks(in: selection) : []
-        guard let change = command.edit(editor.string, selection: selection, softBreaks: breaks) else { return }
-        applyLineEdit(change, preserveBookmarks: command != .delete)
+        guard let change = command.edit(editor.string, selection: selection,
+                                        tabWidth: SourceTabWidth.value, softBreaks: breaks) else { return }
+        let reorder = command == .moveUp || command == .moveDown || LineCommand.sorting.contains(command)
+        applyLineEdit(change, preserveBookmarks: command != .delete, reorderedBy: reorder ? command : nil)
     }
 
     private func visualLineBreaks(in selection: NSRange) -> [Int] {
@@ -1855,24 +1897,37 @@ extension EditorController {
     }
 
     @discardableResult
-    private func applyLineEdit(_ change: LineCommand.Edit, preserveBookmarks: Bool = true) -> Bool {
+    private func applyLineEdit(_ change: LineCommand.Edit, preserveBookmarks: Bool = true,
+                               reorderedBy command: LineCommand? = nil) -> Bool {
         guard editor.isEditable else { return false }
         let source = editor.string as NSString
-        guard !source.substring(with: change.range).utf8.elementsEqual(change.text.utf8) else { return false }
+        let before = source.substring(with: change.range)
+        let changesText = !before.utf8.elementsEqual(change.text.utf8)
+        guard changesText || command != nil else { return false }
         if layout == 0 && !showsSecondEditor { setLayout(2) }
         view.window?.makeFirstResponder(editor)
         let previousLines = lines
         let first = previousLines.line(containing: change.range.location)
-        let affectedMarkers = preserveBookmarks && change.range.length > 0
-            ? bookmarks.filter { NSLocationInRange($0, change.range) }.map { previousLines.line(containing: $0) - first }
+        let affectedMarkers: Set<Int> = preserveBookmarks && change.range.length > 0
+            ? Set(bookmarks.filter { NSLocationInRange($0, change.range) }.map { previousLines.line(containing: $0) - first })
             : []
-        editor.breakUndoCoalescing()
-        editor.insertText(change.text, replacementRange: change.range)
-        editor.breakUndoCoalescing()
+        let mapped = command.map {
+            LineBookmarks.reorderedRows(affectedMarkers, before: before, after: change.text, command: $0)
+        } ?? affectedMarkers
+        if changesText {
+            editor.breakUndoCoalescing()
+            editor.insertText(change.text, replacementRange: change.range)
+            editor.breakUndoCoalescing()
+        }
         if !affectedMarkers.isEmpty {
             let replacedEnd = change.range.location + change.text.utf16.count
-            for old in affectedMarkers where lines.starts.indices.contains(first + old)
-                && lines.starts[first + old] < replacedEnd {
+            if command != nil {
+                bookmarks = bookmarks.filter { $0 < change.range.location || $0 >= replacedEnd }
+            }
+            let includesEmptyLastRow = command != nil && replacedEnd == lines.length
+                && NSMaxRange(change.range) == previousLines.length
+            for old in mapped where lines.starts.indices.contains(first + old)
+                && (lines.starts[first + old] < replacedEnd || includesEmptyLastRow && lines.starts[first + old] == replacedEnd) {
                 bookmarks.insert(lines.starts[first + old])
             }
             refreshSourceGutter()
@@ -1973,6 +2028,7 @@ extension EditorController {
     func changeZoom(_ delta: CGFloat) {
         zoom = delta == 0 ? 1 : min(2, max(0.7, zoom + delta))
         sourceEditors.forEach { $0.font = .monospacedSystemFont(ofSize: 14 * zoom, weight: .regular) }
+        applyTabWidth()
         preview.zoom(to: zoom)
         previewPane.applyReadingLayout()
         scheduleAlignment()

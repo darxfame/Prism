@@ -350,6 +350,7 @@ final class TextDocument: NSDocument {
         let controller = EditorController(document: self)
         editor = controller
         let window = DocumentWindow(contentViewController: controller)
+        window.ownEditor = controller
         window.appearance = ThemeConfiguration.savedAppearance.name.flatMap(NSAppearance.init(named:))
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         window.titlebarAppearsTransparent = true
@@ -367,8 +368,16 @@ final class TextDocument: NSDocument {
         addWindowController(NSWindowController(window: window))
     }
 
+    override var windowForSheet: NSWindow? {
+        (windowControllers.first?.window as? DocumentWindow)?.rightWorkspace?.host ?? super.windowForSheet
+    }
+
     override func showWindows() {
         let own = windowControllers.first?.window as? DocumentWindow
+        if let own, let workspace = own.rightWorkspace {
+            workspace.selectRight(own)
+            return
+        }
         if let window = own, window.prismTabs == nil {
             if let parent = windowToJoin as? DocumentWindow, parent !== window, parent.isVisible,
                !window.isVisible, !parent.isPostIt, let group = parent.prismTabs {
