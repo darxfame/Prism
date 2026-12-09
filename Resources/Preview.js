@@ -95,9 +95,9 @@ markdownRenderer.renderer.rules.fence = (tokens, index, options, environment, re
 
 let diagramPageScale = 1;
 const diagramSizes = new WeakMap();
-const diagramResize = new ResizeObserver(entries => {
+const diagramResize = typeof ResizeObserver === "function" ? new ResizeObserver(entries => {
     for (const {target} of entries) diagramSizes.get(target)?.();
-});
+}) : null;
 function setPreviewPageScale(scale) {
     if (!Number.isFinite(scale) || scale < 0.7 || scale > 2.5) return;
     diagramPageScale = scale;
@@ -164,7 +164,7 @@ function installDiagramView(diagram, image, intrinsicWidth) {
     viewport.append(image);
     diagram.replaceChildren(tools, viewport);
     diagramSizes.set(viewport,size);
-    diagramResize.observe(viewport);
+    diagramResize?.observe(viewport);
     change(fit, false);
 }
 let diagramID = 0;
@@ -387,7 +387,7 @@ function updatePreview(text, markdown, anchor) {
         const previousScroll = window.scrollY;
         tableResizeObservers.forEach(observer => observer.disconnect());
         tableResizeObservers = [];
-        for (const viewport of content.querySelectorAll(".diagram-view")) diagramResize.unobserve(viewport);
+        for (const viewport of content.querySelectorAll(".diagram-view")) diagramResize?.unobserve(viewport);
         sourceLines = text.split(/\r\n|\n|\r/);
         if (markdown) {
             content.innerHTML = markdownRenderer.render(text);
