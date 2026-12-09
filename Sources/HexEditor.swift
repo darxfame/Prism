@@ -41,6 +41,17 @@ struct HexByteLayout: Equatable {
 
     func hexPosition(for byte: Int) -> Int { byte * 2 + byte / group }
 
+    func byte(atCharacter character: Int, hex: Bool, count: Int, clamp: Bool) -> Int? {
+        guard count > 0 else { return nil }
+        if character < 0 { return clamp ? 0 : nil }
+        if !hex { return character < count ? character : (clamp ? count - 1 : nil) }
+        let stride = group * 2 + 1
+        let withinGroup = character % stride
+        let index = character / stride * group + withinGroup / 2
+        if withinGroup == stride - 1 { return clamp ? min(count - 1, index - 1) : nil }
+        return index < count ? index : (clamp ? count - 1 : nil)
+    }
+
     static func hex(_ bytes: Data, group: Int = 1) -> String {
         var output: [UInt8] = []
         output.reserveCapacity(bytes.count * 3)
@@ -57,7 +68,8 @@ struct HexByteLayout: Equatable {
 final class HexDocument: NSDocument {
     static let type = "local.readwrite.hex-bytes"
     static let limit = 64 * 1024 * 1024
-    private(set) var bytes = Data()
+    private(set) var bytes = Data() { didSet { byteRevision &+= 1 } }
+    private(set) var byteRevision: UInt64 = 0
     private var savedBytes = Data()
     private weak var editor: HexEditor?
 
@@ -151,6 +163,67 @@ final class HexWindow: NSWindow {
     @objc func copy(_ sender: Any?) { (contentViewController as? HexEditor)?.copyBytes() }
 }
 
+private final class HexByteTable: NSTableView {
+    weak var editor: HexEditor?
+    private var dragColumn: Int?
+    private var dragEvent: NSEvent?
+    private var scrollTimer: Timer?
+
+    override func mouseDown(with event: NSEvent) {
+        endTracking()
+        let point = convert(event.locationInWindow, from: nil)
+        let column = self.column(at: point)
+        guard let editor, editor.isByteColumn(column) else { super.mouseDown(with: event); return }
+        guard let byte = editor.byte(at: point, column: column) else { return }
+        window?.makeFirstResponder(self)
+        editor.startByteSelection(at: byte, extending: event.modifierFlags.contains(.shift))
+        if event.clickCount == 2 { editor.editSelection() }
+        else { dragColumn = column }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard dragColumn != nil else { super.mouseDragged(with: event); return }
+        dragEvent = event
+        updateDrag(event, scroll: true)
+        if scrollTimer == nil {
+            let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in
+                guard let self, let event = self.dragEvent else { return }
+                self.updateDrag(event, scroll: true)
+            }
+            scrollTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard dragColumn != nil else { super.mouseUp(with: event); return }
+        if dragEvent != nil { updateDrag(event, scroll: false) }
+        endTracking()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { endTracking() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func updateDrag(_ event: NSEvent, scroll: Bool) {
+        guard let editor, let fallback = dragColumn else { return }
+        if scroll { _ = autoscroll(with: event) }
+        let point = convert(event.locationInWindow, from: nil)
+        let column = self.column(at: point)
+        if let byte = editor.byte(at: point, column: editor.isByteColumn(column) ? column : fallback, clamp: true) {
+            editor.extendByteSelection(to: byte)
+        }
+    }
+
+    private func endTracking() {
+        scrollTimer?.invalidate()
+        scrollTimer = nil
+        dragEvent = nil
+        dragColumn = nil
+    }
+}
+
 final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     private static let editLimit = 4096
     private static let copyLimit = 1024 * 1024
@@ -158,7 +231,11 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
     private(set) var selectedBytes: Range<Int>?
     private var updatingTableSelection = false
     private weak var document: HexDocument?
-    private let table = NSTableView()
+    private var comparisonWindow: NSWindowController?
+    private let table = HexByteTable()
+    private var selectionAnchor: Int?
+    private static let byteFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    private static let glyphWidth = ("0" as NSString).size(withAttributes: [.font: byteFont]).width
     private let status = NSTextField(labelWithString: "")
     private var pattern = Data()
     private var match: Range<Int>?
@@ -202,14 +279,18 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
         groupPicker.setAccessibilityLabel("Байт в группе Hex")
         groupPicker.target = self
         groupPicker.action = #selector(changeGrouping(_:))
+        let compare = NSButton(title: "Сравнить с файлом…", target: self, action: #selector(compareBytes(_:)))
+        compare.bezelStyle = .rounded
+        compare.toolTip = "Побайтово сравнить текущие данные с файлом на диске"
         let display = NSStackView(views: [
             NSTextField(labelWithString: "Байт в строке:"), widthPicker,
-            NSTextField(labelWithString: "Группы по:"), groupPicker
+            NSTextField(labelWithString: "Группы по:"), groupPicker, compare
         ])
         display.alignment = .centerY
         display.spacing = 8
         status.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         status.textColor = .secondaryLabelColor
+        table.editor = self
         table.setAccessibilityLabel("Байты файла")
         table.usesAlternatingRowBackgroundColors = true
         table.allowsColumnReordering = false
@@ -269,7 +350,7 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
         let field = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTextField
             ?? NSTextField(labelWithString: "")
         field.identifier = identifier
-        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        field.alignment = .left
         let bytes = document.bytes[range]
         let label: String
         switch identifier {
@@ -278,7 +359,7 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
         default: label = String(decoding: bytes.map { (32...126).contains($0) ? $0 : 46 }, as: UTF8.self)
         }
         let rendered = NSMutableAttributedString(string: label, attributes: [
-            .font: font, .foregroundColor: identifier == offsetColumn ? NSColor.secondaryLabelColor : NSColor.labelColor
+            .font: Self.byteFont, .foregroundColor: identifier == offsetColumn ? NSColor.secondaryLabelColor : NSColor.labelColor
         ])
         if identifier != offsetColumn, let selectedBytes {
             let from = max(range.lowerBound, selectedBytes.lowerBound)
@@ -301,7 +382,45 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
         guard !updatingTableSelection else { return }
         match = nil
         selectedBytes = range(for: table.selectedRow)
+        selectionAnchor = selectedBytes?.lowerBound
         refreshSelectionPaint()
+    }
+
+    fileprivate func isByteColumn(_ column: Int) -> Bool {
+        table.tableColumns.indices.contains(column) && table.tableColumns[column].identifier != offsetColumn
+    }
+
+    fileprivate func byte(at point: NSPoint, column: Int, clamp: Bool = false) -> Int? {
+        guard isByteColumn(column), table.numberOfRows > 0 else { return nil }
+        var hit = point
+        if clamp {
+            let top = max(table.visibleRect.minY, table.rect(ofRow: 0).minY)
+            let bottom = min(table.visibleRect.maxY, table.rect(ofRow: table.numberOfRows - 1).maxY)
+            guard bottom > top else { return nil }
+            hit.y = min(max(hit.y, top), bottom - 0.5)
+        }
+        let row = table.row(at: hit)
+        guard let range = range(for: row),
+              let field = table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTextField,
+              let cell = field.cell else { return nil }
+        let origin = field.convert(NSPoint(x: cell.titleRect(forBounds: field.bounds).minX, y: 0), to: table)
+        let character = Int(floor((hit.x - origin.x) / Self.glyphWidth))
+        let hex = table.tableColumns[column].identifier == bytesColumn
+        return byteLayout.byte(atCharacter: character, hex: hex, count: range.count, clamp: clamp).map { range.lowerBound + $0 }
+    }
+
+    fileprivate func startByteSelection(at byte: Int, extending: Bool) {
+        if !extending || selectionAnchor == nil { selectionAnchor = byte }
+        extendByteSelection(to: byte)
+    }
+
+    fileprivate func extendByteSelection(to byte: Int) {
+        let anchor = selectionAnchor ?? byte
+        match = nil
+        let range = min(anchor, byte)..<(max(anchor, byte) + 1)
+        guard range != selectedBytes else { updateStatus(); return }
+        selectedBytes = range
+        reflectByteSelection(at: byte, reveal: false)
     }
 
     func copyHex() throws -> String? {
@@ -320,6 +439,7 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
 
     func refresh(afterEditingAt offset: Int? = nil, inserted: Int = 0) {
         guard isViewLoaded else { return }
+        (comparisonWindow?.contentViewController as? HexComparisonView)?.markSourceChanged()
         match = nil
         if let offset, count > 0 {
             let anchor = min(max(0, offset), count - 1)
@@ -329,6 +449,7 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
         } else {
             selectedBytes = 0..<min(count, byteLayout.width)
         }
+        selectionAnchor = selectedBytes?.lowerBound
         reloadWithSelection()
     }
 
@@ -336,6 +457,7 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
     func selectBytes(_ range: Range<Int>) -> Bool {
         guard range.lowerBound >= 0, range.upperBound <= count, !range.isEmpty else { return false }
         selectedBytes = range
+        selectionAnchor = range.lowerBound
         reflectByteSelection()
         return true
     }
@@ -364,16 +486,18 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
 
     private func updateColumnWidths() {
         if let bytes = table.tableColumns.first(where: { $0.identifier == bytesColumn }) {
-            let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-            let cell = ("0" as NSString).size(withAttributes: [.font: font]).width
             let last = byteLayout.hexPosition(for: byteLayout.width - 1) + 2
-            let width = max(148, ceil(CGFloat(last) * cell) + 16)
+            let width = max(148, ceil(CGFloat(last) * Self.glyphWidth) + 16)
             bytes.title = "Hex · \(byteLayout.width) байт"
+            // Growing via minWidth alone changes the model width without refreshing AppKit's cell frames.
+            if width > bytes.width { bytes.width = width }
             bytes.minWidth = width
             bytes.width = width
         }
         if let ascii = table.tableColumns.first(where: { $0.identifier == asciiColumn }) {
-            ascii.minWidth = max(90, CGFloat(byteLayout.width * 8 + 14))
+            let width = max(90, CGFloat(byteLayout.width * 8 + 14))
+            if width > ascii.width { ascii.width = width }
+            ascii.minWidth = width
         }
     }
 
@@ -383,12 +507,12 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
         reflectByteSelection()
     }
 
-    private func reflectByteSelection() {
+    private func reflectByteSelection(at endpoint: Int? = nil, reveal: Bool = true) {
         updatingTableSelection = true
         if let selectedBytes {
-            let row = selectedBytes.lowerBound / byteLayout.width
+            let row = (endpoint ?? selectedBytes.lowerBound) / byteLayout.width
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            table.scrollRowToVisible(row)
+            if reveal { table.scrollRowToVisible(row) }
         } else { table.deselectAll(nil) }
         updatingTableSelection = false
         refreshSelectionPaint()
@@ -412,6 +536,60 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
                             prefix, selectedBytes.lowerBound, selectedBytes.upperBound - 1, selectedBytes.count.formatted())
         }
         status.stringValue = label
+    }
+
+    @objc private func compareBytes(_ sender: NSButton) {
+        guard let parent = view.window, parent.attachedSheet == nil, let document else { return }
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = false
+        picker.message = "Выберите файл для побайтового сравнения."
+        picker.directoryURL = document.fileURL?.deletingLastPathComponent()
+        picker.beginSheetModal(for: parent) { [weak self, weak document, weak parent, weak sender] result in
+            guard result == .OK, let url = picker.url, let document else { return }
+            let left = document.bytes
+            let revision = document.byteRevision
+            let limit = HexDocument.limit
+            let name = document.displayName + (document.isDocumentEdited ? " (с правками)" : "")
+            let title = sender?.title ?? ""
+            sender?.isEnabled = false
+            sender?.title = "Сравниваю…"
+            Task { @MainActor in
+                defer {
+                    sender?.isEnabled = true
+                    sender?.title = title
+                }
+                do {
+                    let comparison = try await Task.detached(priority: .userInitiated) {
+                        let right = try LocalEditorFile.read(url.resolvingSymlinksInPath(), limit: limit)
+                        return HexComparison(left: left, right: right)
+                    }.value
+                    guard let self, parent?.isVisible == true else { return }
+                    self.showComparison(comparison, leftName: name, rightName: url.lastPathComponent,
+                                        sourceChanged: revision != document.byteRevision)
+                } catch EditorExtensionError.size {
+                    self?.presentHexError(HexDocumentError.tooLarge)
+                } catch { self?.presentHexError(error) }
+            }
+        }
+    }
+
+    private func showComparison(_ comparison: HexComparison, leftName: String, rightName: String, sourceChanged: Bool) {
+        comparisonWindow?.close()
+        let content = HexComparisonView(comparison: comparison, leftName: leftName, rightName: rightName)
+        content.onClose = { [weak self] in self?.comparisonWindow = nil }
+        let window = NSWindow(contentViewController: content)
+        window.title = "Сравнение байтов"
+        window.subtitle = "По смещениям · Только просмотр"
+        if sourceChanged { content.markSourceChanged() }
+        window.delegate = content
+        window.tabbingMode = .disallowed
+        window.appearance = view.window?.appearance
+        window.setContentSize(NSSize(width: 940, height: 525))
+        window.contentMinSize = NSSize(width: 520, height: 300)
+        window.center()
+        let controller = NSWindowController(window: window)
+        comparisonWindow = controller
+        controller.showWindow(nil)
     }
 
     @objc private func chooseRange() {
@@ -459,7 +637,7 @@ final class HexEditor: NSViewController, NSTableViewDataSource, NSTableViewDeleg
         _ = selectBytes(found)
     }
 
-    @objc private func editSelection() {
+    @objc fileprivate func editSelection() {
         guard let document else { return }
         if count == 0 { appendBytes(); return }
         guard let range = selectedBytes else { return }
