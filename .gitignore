@@ -4,3 +4,8 @@
 *.p12
 *.p8
 *.key
+
+# Windows packaging output
+/Windows/node_modules/
+/Windows/dist/
+/Windows/java/

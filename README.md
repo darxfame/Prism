@@ -14,7 +14,13 @@
 - **SQL и обычные текстовые файлы.** Подсветка, дополнение ключевых слов и пробный запуск SQL в SQLite-базе в памяти.
 - **Сравнение и история.** Отметьте вкладки для сравнения, переходите между отличиями или восстановите документ из локальной истории за 24 часа.
 
-## Установка
+## Windows
+
+[Сборки Windows x64](https://github.com/darxfame/Prism/actions/workflows/windows.yml) · [Что работает и как собрать](Windows/README.md)
+
+Это предварительная версия для Markdown, а не полный перенос macOS-редактора.
+
+## Установка macOS
 
 Требуется macOS 15 или новее на Apple Silicon. В [GitHub Releases](https://github.com/darxfame/Prism/releases) скачайте `Prism-macOS-arm64.zip` и одноимённый файл `.sha256`. В папке загрузок выполните `shasum -a 256 -c Prism-macOS-arm64.zip.sha256`. Распакуйте архив, перенесите `Prism.app` в «Программы» и откройте его из Finder. Java для PlantUML уже включена.
 

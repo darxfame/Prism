@@ -1,0 +1,62 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+    paths: ['Windows/**', 'Resources/Preview.*', 'Resources/Vendor/**', '.github/workflows/windows.yml', 'LICENSE']
+  pull_request:
+    paths: ['Windows/**', 'Resources/Preview.*', 'Resources/Vendor/**', '.github/workflows/windows.yml', 'LICENSE']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: Windows
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: Windows/package-lock.json
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          architecture: x64
+      - run: |
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          jlink --add-modules java.desktop,java.logging,java.scripting --strip-debug --no-header-files --no-man-pages --output java
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run package:win
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check packaged preview and offline diagrams
+        run: |
+          $env:PRISM_SMOKE_REPORT = Join-Path $env:RUNNER_TEMP 'Prism-Windows-smoke.txt'
+          $package = Start-Process -FilePath '.\dist\Prism-Windows-x64.exe' -ArgumentList '--check-preview' -PassThru
+          if (!$package.WaitForExit(150000)) {
+            Stop-Process -Id $package.Id -Force
+            throw 'Portable Prism did not exit after check'
+          }
+          $package.Refresh()
+          if (!(Test-Path $env:PRISM_SMOKE_REPORT)) { throw "No Prism smoke report (exit $($package.ExitCode))" }
+          $result = Get-Content $env:PRISM_SMOKE_REPORT -Raw
+          Write-Host $result
+          if ($package.ExitCode -ne 0 -or !$result.StartsWith('PASS ')) { throw 'Prism smoke failed' }
+          $sum = (Get-FileHash .\dist\Prism-Windows-x64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sum  Prism-Windows-x64.exe" | Set-Content -Encoding ascii .\dist\Prism-Windows-x64.exe.sha256
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Prism-Windows-x64
+          path: Windows/dist/Prism-Windows-x64.exe*
+          if-no-files-found: error

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; frame-src prism://preview; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <title>Prism</title>
+  <link rel="stylesheet" href="editor.css">
+  <script defer src="editor.js"></script>
+</head>
+<body>
+  <header>
+    <div class="tools" aria-label="Файл">
+      <button id="open" title="Открыть файл (Ctrl+O)">Открыть…</button>
+      <button id="save" title="Сохранить (Ctrl+S)">Сохранить</button>
+    </div>
+    <div class="tools" aria-label="Режим просмотра">
+      <button data-view="source" aria-pressed="false">Исходник</button>
+      <button data-view="split" aria-pressed="true">Рядом</button>
+      <button data-view="reading" aria-pressed="false">Чтение</button>
+    </div>
+    <select id="outline" aria-label="Оглавление">
+      <option value="">Оглавление</option>
+    </select>
+  </header>
+  <main data-view="split">
+    <textarea id="source" spellcheck="false" aria-label="Исходник Markdown"></textarea>
+    <iframe id="preview" title="Предпросмотр Markdown" sandbox="allow-scripts allow-same-origin" src="prism://preview/Preview.html"></iframe>
+  </main>
+  <footer>
+    <span id="filename">Без названия</span>
+    <span id="status" role="status"></span>
+  </footer>
+</body>
+</html>

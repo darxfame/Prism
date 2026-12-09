@@ -1,0 +1,43 @@
+"use strict";
+const editorOrigin = "prism://editor";
+let revision = 0, request = 0;
+const pending = new Map();
+// Keep the API shared with the macOS WebKit preview without giving this frame native IPC.
+Object.defineProperty(window, "webkit", {value:{messageHandlers:{
+    sourceLine:{postMessage: value => parent.postMessage({kind:"sourceLine",value,revision},editorOrigin)},
+    toggleTask:{postMessage: value => parent.postMessage({kind:"toggleTask",value,revision},editorOrigin)},
+    plantuml:{postMessage: source => new Promise(resolve => {
+        const id = ++request;
+        const timer = setTimeout(() => {
+            pending.delete(id);
+            resolve({error:"PlantUML не ответил вовремя."});
+        }, 25000);
+        pending.set(id, {resolve,timer});
+        parent.postMessage({kind:"plantuml",source,id,revision},editorOrigin);
+    })}
+}}});
+
+window.addEventListener("message", event => {
+    if (event.source !== parent || event.origin !== editorOrigin || !event.data) return;
+    const message = event.data;
+    if (message.kind === "render") {
+        revision = message.revision;
+        updatePreview(message.text, true, message.anchor);
+        if (message.outline) parent.postMessage({kind:"outline",items:headingsIn(message.text),revision},editorOrigin);
+    } else if (message.kind === "jump") {
+        jumpToLine(message.line);
+    } else if (message.kind === "diagramResult") {
+        const job = pending.get(message.id);
+        if (!job) return;
+        pending.delete(message.id);
+        clearTimeout(job.timer);
+        job.resolve(message.result);
+    }
+});
+window.addEventListener("DOMContentLoaded", () => {
+    parent.postMessage({kind:"ready"},editorOrigin);
+    document.addEventListener("click", event => {
+        const link = event.target.closest("a");
+        if (link && !link.getAttribute("href")?.startsWith("#")) event.preventDefault();
+    });
+});
