@@ -10,6 +10,9 @@ const openButton = document.querySelector("#open");
 const saveButton = document.querySelector("#save");
 const previewOrigin = "prism://preview";
 let savedText = "", name = "Без названия", revision = 0, ready = false, operation = false, timer;
+const reading = createReadingLayout(frame, settings => {
+    if (ready) toPreview({kind:"layout",settings});
+});
 
 function toPreview(message) { frame.contentWindow.postMessage(message, previewOrigin); }
 function caret() {
@@ -73,7 +76,8 @@ function sourceLine(line, column) {
 window.addEventListener("message", async event => {
     if (event.source !== frame.contentWindow || event.origin !== previewOrigin || !event.data) return;
     const msg = event.data;
-    if (msg.kind === "ready") { ready = true; render(true); return; }
+    if (msg.kind === "ready") { ready = true; reading.refresh(); render(true); return; }
+    if (msg.kind === "zoomWheel" && (msg.delta === -1 || msg.delta === 1)) { reading.wheel(msg.delta); return; }
     if (msg.revision !== revision) return;
     if (msg.kind === "outline" && Array.isArray(msg.items)) {
         outline.replaceChildren(new Option("Оглавление",""));
@@ -105,11 +109,13 @@ saveButton.addEventListener("click",()=>save(false));
 window.prism.onCommand(command => {
     if (command === "open") open();
     else if (command === "save" || command === "saveAs") save(command === "saveAs");
+    else reading.command(command);
 });
 for (const button of document.querySelectorAll("button[data-view]")) {
     button.addEventListener("click", () => {
         shell.dataset.view = button.dataset.view;
         for (const peer of document.querySelectorAll("button[data-view]")) peer.setAttribute("aria-pressed",peer===button?"true":"false");
+        reading.refresh();
         render(false);
     });
 }

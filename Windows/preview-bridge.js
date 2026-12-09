@@ -24,6 +24,19 @@ window.addEventListener("message", event => {
         revision = message.revision;
         updatePreview(message.text, true, message.anchor);
         if (message.outline) parent.postMessage({kind:"outline",items:headingsIn(message.text),revision},editorOrigin);
+    } else if (message.kind === "layout") {
+        const {left,right,alignment,indent} = message.settings || {};
+        const style = document.documentElement.style;
+        for (const [name, value] of [["left",left],["right",right]]) {
+            if (Number.isFinite(value) && value >= 0 && value <= 100) style.setProperty("--reading-" + name, value + "%");
+            else style.removeProperty("--reading-" + name);
+        }
+        if (["left","center","right","justify"].includes(alignment)) style.setProperty("--reading-alignment",alignment);
+        if (Number.isFinite(indent) && indent >= -80 && indent <= 100) {
+            style.setProperty("--reading-paragraph-indent", indent + "px");
+            style.setProperty("--reading-paragraph-padding", Math.max(0,-indent) + "px");
+        }
+        if (currentAnchor) alignPreview(currentAnchor);
     } else if (message.kind === "jump") {
         jumpToLine(message.line);
     } else if (message.kind === "diagramResult") {
@@ -41,3 +54,9 @@ window.addEventListener("DOMContentLoaded", () => {
         if (link && !link.getAttribute("href")?.startsWith("#")) event.preventDefault();
     });
 });
+
+window.addEventListener("wheel", event => {
+    if (!event.ctrlKey || !event.deltaY) return;
+    event.preventDefault();
+    parent.postMessage({kind:"zoomWheel",delta:Math.sign(event.deltaY)},editorOrigin);
+}, {passive:false});

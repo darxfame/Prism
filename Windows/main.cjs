@@ -20,7 +20,7 @@ protocol.registerSchemesAsPrivileged([
     {scheme:"rw-image", privileges:{standard:true, secure:true}}
 ]);
 
-const editorAssets = new Set(["index.html","editor.js","editor.css"]);
+const editorAssets = new Set(["index.html","editor.js","editor.css","layout.js"]);
 const types = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8", ".css":"text/css; charset=utf-8",
     ".woff2":"font/woff2", ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".gif":"image/gif",
     ".webp":"image/webp", ".svg":"image/svg+xml", ".bmp":"image/bmp"};
@@ -106,6 +106,13 @@ async function fileAction(action) {
 
 function installIPC() {
     handle("initial", state);
+    handle("zoom", value => {
+        if (typeof value !== "number" || !Number.isFinite(value) || value < 0.7 || value > 2.5) {
+            throw new Error("Масштаб должен быть от 70 до 250 %.");
+        }
+        win.webContents.setZoomFactor(value);
+        return win.webContents.getZoomFactor();
+    });
     handle("open", () => fileAction(async () => {
         if (!await confirmDiscard()) return null;
         const {canceled,filePaths} = await dialog.showOpenDialog(win, {filters,properties:["openFile"]});
@@ -164,11 +171,45 @@ function installMenu() {
         ]},
         {label:"Правка", submenu:[{role:"undo", label:"Отменить"},{role:"redo",label:"Повторить"},
             {type:"separator"},{role:"cut",label:"Вырезать"},{role:"copy",label:"Копировать"},
-            {role:"paste",label:"Вставить"},{role:"selectAll",label:"Выделить всё"}]}
+            {role:"paste",label:"Вставить"},{role:"selectAll",label:"Выделить всё"}]},
+        {label:"Вид", submenu:[
+            {label:"Увеличить",accelerator:"CmdOrCtrl+Plus",click:command("zoomIn")},
+            {label:"Уменьшить",accelerator:"CmdOrCtrl+-",click:command("zoomOut")},
+            {label:"Масштаб 100 %",accelerator:"CmdOrCtrl+0",click:command("zoomReset")},
+            {type:"separator"}, {label:"Линейки чтения",accelerator:"CmdOrCtrl+Shift+U",click:command("rulers")}
+        ]}
     ]));
 }
 
-async function runSmoke(root, report) {
+async function checkReadingControls(frame) {
+    const sleep = () => new Promise(resolve => setTimeout(resolve,110));
+    const zoomLabel = () => win.webContents.executeJavaScript("document.querySelector('#zoom-reset').textContent");
+    const start = win.webContents.getZoomFactor();
+    const before = await zoomLabel();
+    await win.webContents.executeJavaScript("document.querySelector('textarea').dispatchEvent(new WheelEvent('wheel',{deltaY:-120,ctrlKey:true,bubbles:true,cancelable:true}))");
+    await sleep();
+    if (await zoomLabel() === before || win.webContents.getZoomFactor() <= start) throw new Error("Ctrl+wheel failed over source");
+    await frame.executeJavaScript("document.body.dispatchEvent(new WheelEvent('wheel',{deltaY:-120,ctrlKey:true,bubbles:true,cancelable:true}))");
+    await sleep();
+    const zoomed = win.webContents.getZoomFactor();
+    if (zoomed < start+0.19) throw new Error("Ctrl+wheel failed over preview");
+    await frame.executeJavaScript("document.body.dispatchEvent(new WheelEvent('wheel',{deltaY:120,bubbles:true,cancelable:true}))");
+    await sleep();
+    if (Math.abs(win.webContents.getZoomFactor()-zoomed)>0.001) throw new Error("Plain wheel changed zoom");
+    await win.webContents.executeJavaScript("document.querySelector('#ruler-toggle').click()");
+    await win.webContents.executeJavaScript(
+        "document.querySelector('#ruler-left').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',shiftKey:true}));" +
+        "document.querySelector('#ruler-height').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',shiftKey:true}));");
+    await sleep();
+    const margins = await frame.executeJavaScript("document.documentElement.style.getPropertyValue('--reading-left')");
+    const height = await win.webContents.executeJavaScript("document.querySelector('#preview-surface').style.getPropertyValue('--reading-height')");
+    if (!margins.endsWith('%') || height !== "95%") throw new Error("Reading rulers did not reach preview");
+    await win.webContents.executeJavaScript("document.querySelector('#ruler-reset').click(); document.querySelector('#zoom-reset').click()");
+    await sleep();
+    if (win.webContents.getZoomFactor() !== 1) throw new Error("Reset zoom failed");
+}
+
+async function runSmoke(report) {
     if (!report) throw new Error("Missing PRISM_SMOKE_REPORT");
     const until = Date.now() + 45000;
     let counts;
@@ -191,7 +232,8 @@ async function runSmoke(root, report) {
                     await new Promise(resolve => setTimeout(resolve, 50));
                 }
                 if (!changed) throw new Error("Preview task did not update the source");
-                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge\n");
+                await checkReadingControls(frame);
+                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers\n");
                 return;
             }
         }
@@ -247,7 +289,7 @@ app.whenReady().then(async () => {
         });
         installMenu();
         await win.loadURL(editorURL);
-        if (smoke) await runSmoke(temp, report);
+        if (smoke) await runSmoke(report);
         else win.show();
     } catch (error) {
         if (smoke && report) await fs.writeFile(report, String(error.stack || error)).catch(() => {});

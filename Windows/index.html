@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Prism</title>
   <link rel="stylesheet" href="editor.css">
+  <script defer src="layout.js"></script>
   <script defer src="editor.js"></script>
 </head>
 <body>
@@ -19,13 +20,42 @@
       <button data-view="split" aria-pressed="true">Рядом</button>
       <button data-view="reading" aria-pressed="false">Чтение</button>
     </div>
+    <div class="tools" aria-label="Масштаб">
+      <button id="zoom-out" title="Уменьшить (Ctrl + колесо вниз)" aria-label="Уменьшить масштаб">−</button>
+      <button id="zoom-reset" title="Сбросить масштаб (Ctrl+0)">115%</button>
+      <button id="zoom-in" title="Увеличить (Ctrl + колесо вверх)" aria-label="Увеличить масштаб">+</button>
+      <button id="ruler-toggle" title="Линейки чтения (Ctrl+Shift+U)" aria-pressed="false">Линейки</button>
+    </div>
     <select id="outline" aria-label="Оглавление">
       <option value="">Оглавление</option>
     </select>
   </header>
   <main data-view="split">
     <textarea id="source" spellcheck="false" aria-label="Исходник Markdown"></textarea>
-    <iframe id="preview" title="Предпросмотр Markdown" sandbox="allow-scripts allow-same-origin" src="prism://preview/Preview.html"></iframe>
+    <section id="preview-pane" aria-label="Область чтения">
+      <div id="ruler-controls" hidden>
+        <label>Текст
+          <select id="alignment" aria-label="Выравнивание текста">
+            <option value="left">Слева</option><option value="center">По центру</option>
+            <option value="right">Справа</option><option value="justify">По ширине</option>
+          </select>
+        </label>
+        <label>Абзац <input id="indent" type="number" min="-80" max="100" step="4" value="0"
+          title="Положительное число — отступ первой строки; отрицательное — висячий отступ"></label>
+        <button id="ruler-reset" title="Сбросить поля, высоту и отступ">Сбросить</button>
+      </div>
+      <div id="horizontal-ruler" aria-label="Поля чтения" hidden>
+        <span id="ruler-span" aria-hidden="true"></span>
+        <button id="ruler-left" role="slider" aria-label="Левая граница чтения" title="Левое поле"></button>
+        <button id="ruler-right" role="slider" aria-label="Правая граница чтения" title="Правое поле"></button>
+      </div>
+      <div id="preview-surface">
+        <iframe id="preview" title="Предпросмотр Markdown" sandbox="allow-scripts allow-same-origin" src="prism://preview/Preview.html"></iframe>
+        <div id="vertical-ruler" aria-label="Высота чтения" hidden>
+          <button id="ruler-height" role="slider" aria-label="Высота области чтения" aria-orientation="vertical"></button>
+        </div>
+      </div>
+    </section>
   </main>
   <footer>
     <span id="filename">Без названия</span>
