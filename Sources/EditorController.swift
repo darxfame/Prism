@@ -866,7 +866,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     }
 
     private func scheduleAlignment() {
-        guard layout >= 2, !showsSecondEditor else { return }
+        guard layout >= 2, !showsSecondEditor, !synchronizingFromPreview else { return }
         alignmentTask?.cancel()
         let task = DispatchWorkItem { [weak self] in
             guard let self, let anchor = self.anchor() else { return }
@@ -2346,7 +2346,59 @@ extension EditorController {
     }
 
     func changeZoom(_ delta: CGFloat) {
-        zoom = delta == 0 ? 1 : min(2, max(0.7, zoom + delta))
+        setZoom(delta == 0 ? 1 : zoom + delta)
+    }
+
+    // Consume the event before WebKit can apply an independent visual-only pinch.
+    func magnify(by delta: CGFloat, at point: NSPoint, in window: NSWindow) -> Bool {
+        guard isMarkdownDocument, viewIfLoaded?.window === window else { return false }
+        let visibleSources = sourceEditors.filter { text in
+            guard let scroll = text.enclosingScrollView else { return false }
+            return scroll.isDescendant(of: view) && text.window === window && !text.isHiddenOrHasHiddenAncestor
+        }
+        let target = visibleSources.first { text in
+            guard let clip = text.enclosingScrollView?.contentView else { return false }
+            return clip.bounds.contains(clip.convert(point, from: nil))
+        }
+        let web = previewPane.webView
+        let overPreview = web.isDescendant(of: view) && !web.isHiddenOrHasHiddenAncestor
+            && web.bounds.contains(web.convert(point, from: nil))
+        guard target != nil || overPreview else { return false }
+
+        let factor = min(2, max(0.7, zoom * (1 + delta)))
+        guard delta.isFinite, factor != zoom else { return true }
+        let anchors = visibleSources.compactMap { text -> (NSTextView, Int, CGFloat)? in
+            guard let clip = text.enclosingScrollView?.contentView else { return nil }
+            let top = NSPoint(x: clip.bounds.minX + 1, y: clip.bounds.minY + 1)
+            let local = text === target ? text.convert(point, from: nil) : text.convert(top, from: clip)
+            let index = text.characterIndexForInsertion(at: local)
+            guard index != NSNotFound else { return nil }
+            let rect = text.firstRect(forCharacterRange: NSRange(location: index, length: 0), actualRange: nil)
+            return (text, index, rect.midY)
+        }
+        let wasSynchronizing = synchronizingFromPreview
+        synchronizingFromPreview = true
+        // Preview pinching shouldn't be pulled back to a source caret by queued work.
+        alignmentTask?.cancel()
+        setZoom(factor)
+        for (text, index, previousY) in anchors {
+            guard let scroll = text.enclosingScrollView else { continue }
+            let rect = text.firstRect(forCharacterRange: NSRange(location: index, length: 0), actualRange: nil)
+            let clip = scroll.contentView
+            var proposed = clip.bounds
+            proposed.origin.y += previousY - rect.midY
+            clip.scroll(to: clip.constrainBoundsRect(proposed).origin)
+            scroll.reflectScrolledClipView(clip)
+        }
+        synchronizingFromPreview = wasSynchronizing
+        if !overPreview { scheduleAlignment() }
+        return true
+    }
+
+    private func setZoom(_ level: CGFloat) {
+        let factor = min(2, max(0.7, level))
+        guard factor != zoom else { return }
+        zoom = factor
         sourceEditors.forEach { $0.font = .monospacedSystemFont(ofSize: 14 * zoom, weight: .regular) }
         applyTabWidth()
         preview.zoom(to: zoom)

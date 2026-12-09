@@ -280,13 +280,18 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
     private var dark: Bool { mode.selectedSegment == 1 }
 
     init() {
-        super.init(window: NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 418),
-            styleMask: [.titled, .closable], backing: .buffered, defer: false
-        ))
-        window?.title = "Настройки Prism"
-        window?.isReleasedWhenClosed = false
-        window?.delegate = self
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 418),
+                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        super.init(window: panel)
+        panel.title = "Настройки Prism"
+        panel.isReleasedWhenClosed = false
+        // Settings are application-wide, not a document tab or a window in a different Space.
+        panel.tabbingMode = .disallowed
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = true
+        panel.delegate = self
 
         let root = NSView()
         window?.contentView = root
@@ -497,11 +502,12 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
     }
 
     func open(_ page: Page? = nil) {
-        if window?.isVisible != true { loadAppliedSettings() }
+        guard let window else { return }
+        if !window.isVisible { loadAppliedSettings() }
         if let page { sidebar.selectRowIndexes(IndexSet(integer: page.rawValue), byExtendingSelection: false) }
         refreshPreferences()
-        showWindow(nil)
-        window?.makeKeyAndOrderFront(nil)
+        if !NSApp.isActive { NSApp.activate() }
+        window.makeKeyAndOrderFront(nil)
     }
 
     private func refreshPreferences() {

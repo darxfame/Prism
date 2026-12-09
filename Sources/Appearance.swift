@@ -657,6 +657,13 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
 
     override func sendEvent(_ event: NSEvent) {
         if attachedSheet == nil {
+            if event.type == .magnify {
+                let point = event.locationInWindow
+                if ownEditor?.magnify(by: event.magnification, at: point, in: self) == true
+                    || splitWorkspace?.selectedRight?.ownEditor?.magnify(by: event.magnification, at: point, in: self) == true {
+                    return
+                }
+            }
             if event.type == .leftMouseDown { splitWorkspace?.focus(at: event.locationInWindow) }
             if let splitWorkspace, splitWorkspace.rightHasFocus, event.type == .keyDown, event.keyCode == 48,
                event.modifierFlags.intersection([.control, .command, .option]) == .control {
