@@ -110,10 +110,10 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         previews.heightAnchor.constraint(equalToConstant: 104).isActive = true
         previousResult.target = self
         previousResult.action = #selector(openPreviousResult)
-        previousResult.toolTip = "Предыдущий результат поиска в файлах (⇧F4)"
+        previousResult.toolTip = "Предыдущий результат поиска в файлах"
         nextResult.target = self
         nextResult.action = #selector(openNextResult)
-        nextResult.toolTip = "Следующий результат поиска в файлах (F4)"
+        nextResult.toolTip = "Следующий результат поиска в файлах"
         updateNavigationButtons()
         let history = SearchHistoryButton { [weak self] value in
             self?.query.stringValue = value
@@ -477,9 +477,14 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         }
         if tab.windowControllers.isEmpty { tab.makeWindowControllers() }
         tab.showWindows()
-        guard let target = tab.windowControllers.first?.window else { return }
-        target.makeKeyAndOrderFront(nil)
-        (target as? DocumentWindow)?.ownEditor?.revealSearchMatch(match.range)
+        guard let target = tab.windowControllers.first?.window as? DocumentWindow else { return }
+        // showWindows selects a Split tab in its host; its owner window must stay hidden.
+        if let workspace = target.rightWorkspace {
+            guard workspace.selectedRight === target, workspace.host?.attachedSheet == nil else { return }
+        } else {
+            target.makeKeyAndOrderFront(nil)
+        }
+        target.ownEditor?.revealSearchMatch(match.range)
     }
 
     private var openTabs: [TextDocument] { NSDocumentController.shared.documents.compactMap { $0 as? TextDocument } }

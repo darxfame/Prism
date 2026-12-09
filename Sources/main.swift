@@ -322,6 +322,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         sourceSymbols.addItem(command("Пробелы, табуляция и концы строк", #selector(toggleInvisibleCharacters), ""))
         sourceSymbols.addItem(command("Пробелы и табуляция", #selector(toggleWhitespaceMarkers), ""))
         sourceSymbols.addItem(command("Концы строк (LF, CRLF, CR)", #selector(toggleLineEndingMarkers), ""))
+        sourceSymbols.addItem(command("Метки мягкого переноса", #selector(toggleSoftWrapMarkers), ""))
         let symbols = NSMenuItem(title: sourceSymbols.title, action: nil, keyEquivalent: "")
         symbols.submenu = sourceSymbols
         addMenu("Вид", [
@@ -1394,6 +1395,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         case #selector(toggleWhitespaceMarkers): .whitespace
         case #selector(toggleLineEndingMarkers): .endings
         case #selector(toggleIndentGuides): .guides
+        case #selector(toggleSoftWrapMarkers): .softWraps
         default: nil
         }
     }
@@ -1402,6 +1404,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func toggleWhitespaceMarkers() { editor?.toggleSourceDecoration(.whitespace) }
     @objc private func toggleLineEndingMarkers() { editor?.toggleSourceDecoration(.endings) }
     @objc private func toggleIndentGuides() { editor?.toggleSourceDecoration(.guides) }
+    @objc private func toggleSoftWrapMarkers() { editor?.toggleSourceDecoration(.softWraps) }
 
     @objc private func toggleReadOnly() { editor?.toggleSourceReadOnly() }
     @objc private func insertShortDate() { editor?.insertDateTime(long: false) }

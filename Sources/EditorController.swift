@@ -293,6 +293,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         (primaryEditor as? DocumentEditor)?.contextCommandOwner = self
         configureSourceSpelling(primaryEditor)
         (primaryEditor as? DocumentEditor)?.sourceLineIndex = { [weak self] in self?.lines ?? LineIndex("") }
+        (primaryEditor as? DocumentEditor)?.sourceIndentLanguage = { [weak self] in self?.sourceSyntaxExtension ?? "" }
         (primaryEditor as? DocumentEditor)?.sourceLineIsHidden = { [weak self] in self?.folding.contains($0) == true }
         if isJSONDocument {
             (editor as? DocumentEditor)?.onSourceClick = { [weak self] in self?.syncJSONTreeToCaret() }
@@ -445,6 +446,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         text.isEditable = primaryEditor.isEditable
         text.delegate = self
         text.sourceLineIndex = { [weak self] in self?.lines ?? LineIndex("") }
+        text.sourceIndentLanguage = { [weak self] in self?.sourceSyntaxExtension ?? "" }
         text.sourceLineIsHidden = { [weak self] in self?.folding.contains($0) == true }
         text.setSelectedRange(primaryEditor.selectedRange())
         text.setAccessibilityLabel("Вторая панель исходника")
@@ -1605,7 +1607,7 @@ extension EditorController {
     }
 
     func normalizeLineEndings(to separator: String) {
-        guard separator == "\n" || separator == "\r\n" else { return }
+        guard ["\n", "\r\n", "\r"].contains(separator) else { return }
         let updated = editor.string.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let converted = separator == "\n" ? updated : updated.replacingOccurrences(of: "\n", with: separator)
         guard !editor.string.utf8.elementsEqual(converted.utf8) else { return }

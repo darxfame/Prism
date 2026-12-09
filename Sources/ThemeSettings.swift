@@ -263,7 +263,7 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
     private lazy var lineNumbers = NSButton(checkboxWithTitle: "Номера строк в редакторе", target: self,
                                             action: #selector(changeLineNumbers))
 
-    private lazy var autoIndent = NSButton(checkboxWithTitle: "Сохранять отступ при Enter", target: self,
+    private lazy var autoIndent = NSButton(checkboxWithTitle: "Автоотступ при Enter", target: self,
                                            action: #selector(changeAutoIndent))
 
     private lazy var tabWidth: NSPopUpButton = {

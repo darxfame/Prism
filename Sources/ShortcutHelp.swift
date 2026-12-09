@@ -54,6 +54,10 @@ final class ShortcutHelp: NSWindowController {
         lines.append(NSAttributedString(string: "\nИсходник\n", attributes: title))
         lines.append(NSAttributedString(string: "⌥⇧⌘ + стрелки\t", attributes: commandKeys))
         lines.append(NSAttributedString(string: "Расширить прямоугольное выделение\n", attributes: commandText))
+        lines.append(NSAttributedString(string: "⌥⇧⌘ + Home/End\t", attributes: commandKeys))
+        lines.append(NSAttributedString(string: "До начала или конца строки\n", attributes: commandText))
+        lines.append(NSAttributedString(string: "⌥⇧⌘ + PgUp/PgDn\t", attributes: commandKeys))
+        lines.append(NSAttributedString(string: "На страницу вверх или вниз\n", attributes: commandText))
 
         let scroll = window?.contentView as? NSScrollView
         (scroll?.documentView as? NSTextView)?.textStorage?.setAttributedString(lines)

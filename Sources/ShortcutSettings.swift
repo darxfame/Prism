@@ -152,6 +152,8 @@ final class ShortcutBindings {
         case "findInCharacterRange": return "find.characterRange"
         case "nextResult": return "find.next"
         case "previousResult": return "find.previous"
+        case "nextSearchFileResult": return "find.files.next"
+        case "previousSearchFileResult": return "find.files.previous"
         case "selectBetweenPoints": return "selection.anchor"
         case "selectColumn": return "column.select"
         case "columnEditor": return "column.editor"

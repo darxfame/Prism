@@ -3,6 +3,7 @@ import AppKit
 struct SourceContextMenu {
     private static let key = "PrismSourceContextMenu.v1"
     static let limit = 16
+    static let standardCommands = ["find.files.next", "find.files.previous"]
     private let defaults: UserDefaults
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -19,7 +20,7 @@ struct SourceContextMenu {
     }
 
     func ordered(in entries: [ShortcutBindings.Entry]) -> [ShortcutBindings.Entry] {
-        let ids = clean(defaults.stringArray(forKey: Self.key) ?? [], entries: entries)
+        let ids = clean(defaults.stringArray(forKey: Self.key) ?? Self.standardCommands, entries: entries)
         return ids.compactMap { id in entries.first { $0.id == id } }
     }
 
@@ -202,7 +203,8 @@ final class SourceContextMenuSettings: NSWindowController, NSTableViewDelegate, 
     }
 
     @objc private func resetMenu() {
-        selected = []
-        commit(selection: nil)
+        let standard = SourceContextMenu.standardCommands
+        selected = standard.compactMap { id in entries.first { $0.id == id } }
+        commit(selection: selected.isEmpty ? nil : 0)
     }
 }

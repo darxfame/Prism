@@ -5,6 +5,15 @@ struct SourceDecorations: OptionSet {
     static let whitespace = Self(rawValue: 1 << 0)
     static let endings = Self(rawValue: 1 << 1)
     static let guides = Self(rawValue: 1 << 2)
+    static let softWraps = Self(rawValue: 1 << 3)
+
+    static func beginsWrappedFragment(at offset: Int, in text: NSString) -> Bool {
+        guard offset > 0, offset < text.length else { return false }
+        switch text.character(at: offset - 1) {
+        case 10, 13, 0x2028, 0x2029: return false
+        default: return true
+        }
+    }
     static let invisible: Self = [.whitespace, .endings]
 
     static func lineEnding(at index: Int, in text: NSString) -> String? {
@@ -37,6 +46,21 @@ struct SourceDecorations: OptionSet {
             guard visible.length > 0 else { return }
             let start = manager.characterIndexForGlyph(at: fragment.location)
             let first = manager.location(forGlyphAt: fragment.location)
+            if contains(.softWraps), line.height > 0,
+               Self.beginsWrappedFragment(at: start, in: text) {
+                let x = origin.x + line.minX + first.x - 3
+                let y = origin.y + line.midY
+                let arrow = NSBezierPath()
+                arrow.move(to: NSPoint(x: x - 8, y: y - 4))
+                arrow.line(to: NSPoint(x: x - 8, y: y))
+                arrow.line(to: NSPoint(x: x, y: y))
+                arrow.move(to: NSPoint(x: x - 3, y: y - 2))
+                arrow.line(to: NSPoint(x: x, y: y))
+                arrow.line(to: NSPoint(x: x - 3, y: y + 2))
+                shade.setStroke()
+                arrow.lineWidth = 1
+                arrow.stroke()
+            }
             if contains(.guides), start < text.length,
                start == 0 || text.character(at: start - 1) == 10
                     || (text.character(at: start - 1) == 13 && text.character(at: start) != 10) {

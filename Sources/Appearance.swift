@@ -810,6 +810,7 @@ final class DocumentEditor: NSTextView {
 
     var sourceLineIsHidden: ((Int) -> Bool)?
     var sourceLineIndex: (() -> LineIndex)?
+    var sourceIndentLanguage: (() -> String)?
     private var rectangle: (anchor: ColumnSelection.Position, head: ColumnSelection.Position, lines: LineIndex)?
     private var columnAnchor: ColumnSelection.Position?
     private var columnLines: LineIndex?
@@ -820,35 +821,55 @@ final class DocumentEditor: NSTextView {
         let modifiers = event.modifierFlags.intersection([.option, .shift, .control, .command])
         if modifiers == [.command, .option, .shift], !hasMarkedText(),
            let key = event.charactersIgnoringModifiers?.unicodeScalars.first {
-            let motion: (row: Int, column: Int)?
             switch Int(key.value) {
-            case NSUpArrowFunctionKey: motion = (-1, 0)
-            case NSDownArrowFunctionKey: motion = (1, 0)
-            case NSLeftArrowFunctionKey: motion = (0, -1)
-            case NSRightArrowFunctionKey: motion = (0, 1)
-            default: motion = nil
-            }
-            if let motion {
-                extendRectangle(row: motion.row, column: motion.column)
+            case NSUpArrowFunctionKey, NSDownArrowFunctionKey, NSLeftArrowFunctionKey, NSRightArrowFunctionKey,
+                 NSHomeFunctionKey, NSEndFunctionKey, NSPageUpFunctionKey, NSPageDownFunctionKey:
+                extendRectangle(towards: Int(key.value))
                 return
+            default: break
             }
         }
         super.keyDown(with: event)
     }
 
-    private func extendRectangle(row step: Int, column shift: Int) {
+    private func extendRectangle(towards key: Int) {
         validateColumnSelection()
         let lines = rectangle?.lines ?? sourceLineIndex?() ?? LineIndex(string)
+        let source = string as NSString
+        let tabWidth = SourceTabWidth.value
         let anchor = rectangle?.anchor ?? ColumnSelection.position(at: selectedRange().location, in: lines,
-                                      source: string as NSString, tabWidth: SourceTabWidth.value)
+                                                                   source: source, tabWidth: tabWidth)
         var head = rectangle?.head ?? anchor
-        if step != 0 {
+        switch key {
+        case NSUpArrowFunctionKey, NSDownArrowFunctionKey, NSPageUpFunctionKey, NSPageDownFunctionKey:
+            let step = (key == NSUpArrowFunctionKey || key == NSPageUpFunctionKey) ? -1 : 1
+            var count = 1
+            if (key == NSPageUpFunctionKey || key == NSPageDownFunctionKey), let layoutManager, let font {
+                let viewport = enclosingScrollView?.contentView.bounds.height ?? bounds.height
+                let rows = viewport / max(1, layoutManager.defaultLineHeight(for: font))
+                if rows.isFinite {
+                    count = max(1, Int(min(CGFloat(ColumnSelection.maximumRows), rows)) - 1)
+                }
+            }
             var row = head.row + step
-            while lines.starts.indices.contains(row), sourceLineIsHidden?(lines.starts[row]) == true { row += step }
-            guard lines.starts.indices.contains(row), abs(row - anchor.row) < ColumnSelection.maximumRows else { return }
-            head.row = row
-        } else {
-            head.column = min(max(anchor.column + 8192, head.column), max(0, head.column + shift))
+            while count > 0, lines.starts.indices.contains(row), abs(row - anchor.row) < ColumnSelection.maximumRows {
+                if sourceLineIsHidden?(lines.starts[row]) != true {
+                    head.row = row
+                    count -= 1
+                }
+                row += step
+            }
+            guard head.row != (rectangle?.head ?? anchor).row else { return }
+        case NSHomeFunctionKey:
+            head.column = 0
+        case NSEndFunctionKey:
+            let row = SourceLine(head.row, in: lines, source: source)
+            head.column = row.content.reduce(0) { SourceTabWidth.advance($0, by: $1, width: tabWidth) }
+        case NSLeftArrowFunctionKey:
+            head.column = max(0, head.column - 1)
+        case NSRightArrowFunctionKey:
+            head.column = min(max(anchor.column + 8192, head.column), head.column + 1)
+        default: return
         }
         if selectRectangle(from: anchor, to: head, lines: lines) {
             let edge = head.row < anchor.row ? columnSegments.first : columnSegments.last
@@ -868,7 +889,8 @@ final class DocumentEditor: NSTextView {
         let lines = sourceLineIndex?() ?? LineIndex(string)
         guard selection.location <= lines.length else { super.insertNewline(sender); return }
         let text = SourceLine.newline(at: selection.location, in: lines, source: string as NSString,
-                                      inheritIndent: SourceAutoIndent.enabled)
+                                      inheritIndent: SourceAutoIndent.enabled,
+                                      language: sourceIndentLanguage?() ?? "", tabWidth: SourceTabWidth.value)
         insertText(text, replacementRange: selection)
     }
 

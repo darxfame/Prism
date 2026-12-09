@@ -16,7 +16,8 @@ struct SourceLine {
         ending = source.substring(with: NSRange(location: bodyEnd, length: end - bodyEnd))
     }
 
-    static func newline(at offset: Int, in lines: LineIndex, source: NSString, inheritIndent: Bool) -> String {
+    static func newline(at offset: Int, in lines: LineIndex, source: NSString, inheritIndent: Bool,
+                        language: String = "", tabWidth: Int = 4) -> String {
         let row = lines.line(containing: offset)
         let start = lines.starts[row]
         // The next line start includes this line's terminator. On the final line, use the preceding terminator.
@@ -32,7 +33,44 @@ struct SourceLine {
             end += 1
         }
         let indent = source.substring(with: NSRange(location: start, length: end - start))
-        return separator + indent
+        let length = offset - end
+        let prefix = length > 0 && length <= 8192
+            ? source.substring(with: NSRange(location: end, length: length)) : ""
+        let extra = opensIndent(after: prefix, language: language)
+            ? (indent.last == "\t" ? "\t" : String(repeating: " ", count: tabWidth)) : ""
+        return separator + indent + extra
+    }
+
+    private static func opensIndent(after prefix: String, language: String) -> Bool {
+        let openers: String
+        switch language {
+        case "py": openers = "([:"
+        case "yaml", "yml": openers = ":"
+        case "json", "jsonrpc", "json-rpc", "swift", "js", "jsx", "mjs", "ts", "tsx",
+             "kt", "kts", "java", "c", "h", "cpp", "hpp", "cs", "go", "rs", "css":
+            openers = "{[("
+        default: return false
+        }
+        let visible = NSMutableString(string: prefix)
+        let matches = BracketCheck.ignoredText(for: language)?.matches(
+            in: prefix, range: NSRange(location: 0, length: visible.length)) ?? []
+        for match in matches.reversed() {
+            let masked = visible.substring(with: match.range).trimmingCharacters(in: .whitespaces)
+            let comment = masked.hasPrefix("//") || masked.hasPrefix("/*") ||
+                ((language == "py" || language == "yaml" || language == "yml") && masked.hasPrefix("#"))
+            // A literal is still a token: don't mistake an opener before it for a trailing one.
+            visible.replaceCharacters(in: match.range, with: comment ? " " : "_")
+        }
+        let code = (visible as String).trimmingCharacters(in: .whitespaces)
+        guard let last = code.last, openers.contains(last) else { return false }
+        if language == "py", last == ":" {
+            let words = code.split { !$0.isLetter }
+            guard let keyword = words.first else { return false }
+            return ["if", "elif", "else", "for", "while", "def", "class", "try", "except", "finally",
+                    "with", "match", "case"].contains(keyword) ||
+                (keyword == "async" && words.count > 1 && ["for", "def", "with"].contains(words[1]))
+        }
+        return true
     }
 
     var text: String { content + ending }

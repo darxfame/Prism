@@ -76,7 +76,7 @@ struct BracketCheck: Sendable {
     private static let csv = try! NSRegularExpression(pattern: #""(?:""|[^"])*""#)
     private static let markup = try! NSRegularExpression(pattern: #"<!--[\s\S]*?(?:-->|\z)|<!\[CDATA\[[\s\S]*?(?:\]\]>|\z)|(?<==)\s*(?:"[^"]*"|'[^']*')"#)
 
-    private static func ignoredText(for fileExtension: String) -> NSRegularExpression? {
+    static func ignoredText(for fileExtension: String) -> NSRegularExpression? {
         switch fileExtension {
         case "json", "jsonrpc", "json-rpc": return json
         case "sql": return sql
