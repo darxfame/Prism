@@ -93,6 +93,80 @@ markdownRenderer.renderer.rules.fence = (tokens, index, options, environment, re
     return standardFence(tokens, index, options, environment, renderer);
 };
 
+let diagramPageScale = 1;
+const diagramSizes = new WeakMap();
+const diagramResize = new ResizeObserver(entries => {
+    for (const {target} of entries) diagramSizes.get(target)?.();
+});
+function setPreviewPageScale(scale) {
+    if (!Number.isFinite(scale) || scale < 0.7 || scale > 2.5) return;
+    diagramPageScale = scale;
+    for (const viewport of content.querySelectorAll(".diagram-view")) diagramSizes.get(viewport)?.();
+}
+
+function diagramIntrinsicWidth(svgHead) {
+    const tag = svgHead.match(/<svg(?:\s|>)[^>]*>/i)?.[0] ?? "";
+    const box = tag.match(/\sviewBox\s*=\s*["']([^"']+)["']/i)?.[1]?.trim().split(/[\s,]+/);
+    const width = Number(box?.[2]);
+    return box?.length === 4 && Number.isFinite(width) && width > 0 ? Math.min(width, 16384) : 0;
+}
+function installDiagramView(diagram, image, intrinsicWidth) {
+    const tools = document.createElement("div");
+    tools.className = "diagram-tools";
+    tools.setAttribute("role", "group");
+    tools.setAttribute("aria-label", "Масштаб схемы");
+    const viewport = document.createElement("div");
+    viewport.className = "diagram-view";
+    viewport.tabIndex = 0;
+    viewport.setAttribute("role", "region");
+    viewport.setAttribute("aria-label", image.alt);
+    const percentages = [50, 75, 100, 125, 150, 200, 300, 400, 600, 800];
+    const fit = percentages.indexOf(100);
+    let step = fit, local = false;
+    const label = document.createElement("output");
+    label.setAttribute("aria-label", "Масштаб схемы относительно вписывания");
+    const button = (text, title, action) => {
+        const node = document.createElement("button");
+        node.type = "button";
+        node.textContent = text;
+        node.title = title;
+        node.setAttribute("aria-label", title);
+        node.addEventListener("click", action);
+        return node;
+    };
+    const minus = button("−", "Уменьшить схему", () => change(step - 1));
+    const plus = button("+", "Увеличить схему", () => change(step + 1));
+    const reset = button("Вписать", "Сбросить масштаб схемы и вписать её в колонку", () => {
+        change(fit);
+        viewport.scrollLeft = 0;
+    });
+    function change(next, manual = true) {
+        local = manual;
+        step = Math.min(percentages.length - 1, Math.max(0, next));
+        label.textContent = percentages[step] + " %";
+        size();
+        minus.disabled = step === 0;
+        plus.disabled = step === percentages.length - 1;
+    }
+    function size() {
+        if (!image.naturalWidth || !viewport.clientWidth) return;
+        const fitWidth = Math.min(intrinsicWidth || image.naturalWidth,viewport.clientWidth * (local ? 1 : Math.max(1,diagramPageScale)));
+        image.style.width = (fitWidth * percentages[step] / 100) + "px";
+    }
+    image.addEventListener("load", size, {once: true});
+    viewport.addEventListener("wheel", event => {
+        if (!event.ctrlKey || !event.deltaY) return;
+        event.preventDefault();
+        event.stopPropagation();
+        change(step - Math.sign(event.deltaY));
+    }, {passive: false});
+    tools.append(minus, label, plus, reset);
+    viewport.append(image);
+    diagram.replaceChildren(tools, viewport);
+    diagramSizes.set(viewport,size);
+    diagramResize.observe(viewport);
+    change(fit, false);
+}
 let diagramID = 0;
 let previewDark = null;
 let diagramQueue = Promise.resolve();
@@ -105,22 +179,24 @@ async function renderDiagrams() {
         const code = diagram.querySelector("code").textContent;
         const engine = diagram.dataset.diagram;
         try {
-            let url;
+            let url, svgHead;
             if (engine === "mermaid") {
                 window.mermaid.initialize({startOnLoad: false, securityLevel: "strict", theme: dark ? "dark" : "neutral",
                     flowchart: {htmlLabels: false}, suppressErrorRendering: true});
                 const result = await window.mermaid.render("rw-diagram-" + (++diagramID), code);
+                svgHead = result.svg.slice(0,8192);
                 url = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(result.svg);
             } else {
                 const result = await window.webkit.messageHandlers.plantuml.postMessage(code);
                 if (result.error) throw new Error(result.error);
+                svgHead = atob(result.svg.slice(0,8192));
                 url = "data:image/svg+xml;base64," + result.svg;
             }
             if (!diagram.isConnected) continue;
             const image = new Image();
             image.alt = engine === "mermaid" ? "Схема Mermaid" : "Схема PlantUML";
             image.src = url;
-            diagram.replaceChildren(image);
+            installDiagramView(diagram, image, diagramIntrinsicWidth(svgHead));
         } catch (error) {
             if (!diagram.isConnected) continue;
             const message = document.createElement("div");
@@ -311,6 +387,7 @@ function updatePreview(text, markdown, anchor) {
         const previousScroll = window.scrollY;
         tableResizeObservers.forEach(observer => observer.disconnect());
         tableResizeObservers = [];
+        for (const viewport of content.querySelectorAll(".diagram-view")) diagramResize.unobserve(viewport);
         sourceLines = text.split(/\r\n|\n|\r/);
         if (markdown) {
             content.innerHTML = markdownRenderer.render(text);
@@ -515,7 +592,7 @@ content.addEventListener("change", event => {
 });
 
 content.addEventListener("click", event => {
-    if (event.target.closest("input, .table-resize")) return;
+    if (event.target.closest("input, button, .diagram-view, .table-resize")) return;
     const selection = window.getSelection();
     if (!currentAnchor || event.target.closest("a") || (selection && !selection.isCollapsed)) return;
     const block = event.target.closest("[data-first-line]");

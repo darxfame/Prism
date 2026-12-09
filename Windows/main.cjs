@@ -309,7 +309,7 @@ function installMenu() {
 
 async function checkReadingControls(frame) {
     const sleep = () => new Promise(resolve => setTimeout(resolve,110));
-    const zoomLabel = () => win.webContents.executeJavaScript("document.querySelector('#zoom-reset').textContent");
+    const zoomLabel = () => win.webContents.executeJavaScript("document.querySelector('#zoom-level').textContent");
     const start = win.webContents.getZoomFactor();
     const before = await zoomLabel();
     await win.webContents.executeJavaScript("document.querySelector('textarea').dispatchEvent(new WheelEvent('wheel',{deltaY:-120,ctrlKey:true,bubbles:true,cancelable:true}))");
@@ -330,6 +330,26 @@ async function checkReadingControls(frame) {
     const margins = await frame.executeJavaScript("document.documentElement.style.getPropertyValue('--reading-left')");
     const height = await win.webContents.executeJavaScript("document.querySelector('[data-ui=preview-surface]').style.getPropertyValue('--reading-height')");
     if (!margins.endsWith('%') || height !== "95%") throw new Error("Reading rulers did not reach preview");
+    for (let attempt=0;attempt<80;attempt++) {
+        const ready=await frame.executeJavaScript("document.querySelector('[data-diagram=plantuml] img')?.naturalWidth>0");
+        if (ready) break;
+        await sleep();
+    }
+    const diagramZoom = await frame.executeJavaScript(`(() => {
+        const block = document.querySelector('[data-diagram=plantuml]');
+        const image = block.querySelector('img');
+        const view = block.querySelector('.diagram-view');
+        const buttons = block.querySelectorAll('button');
+        if (!image?.naturalWidth) return false;
+        buttons[2].click();
+        const initial = image.getBoundingClientRect().width;
+        buttons[1].click(); buttons[1].click(); buttons[1].click(); buttons[1].click(); buttons[1].click();
+        const enlarged = image.getBoundingClientRect().width;
+        const overflow = view.scrollWidth > view.clientWidth;
+        buttons[2].click();
+        return initial>0 && enlarged>initial*1.9 && overflow && Math.abs(initial-image.getBoundingClientRect().width)<1;
+    })()`);
+    if (!diagramZoom) throw new Error("PlantUML did not grow and reset independently");
     await win.webContents.executeJavaScript("document.querySelector('[data-ui=ruler-reset]').click(); document.querySelector('#zoom-reset').click()");
     await sleep();
     if (win.webContents.getZoomFactor() !== 1) throw new Error("Reset zoom failed");
@@ -475,7 +495,7 @@ async function runSmoke(report) {
                 await checkReadingControls(frame);
                 await checkTextEditor();
                 await checkWorkspaceSplit();
-                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save, two workspace groups and split move with Undo\n");
+                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, PlantUML zoom width/scroll/reset, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save, two workspace groups and split move with Undo\n");
                 return;
             }
         }

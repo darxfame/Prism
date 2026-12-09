@@ -28,6 +28,8 @@ window.addEventListener("message", event => {
         documentId = message.documentId;
         updatePreview(message.text, true, message.anchor);
         if (message.outline) parent.postMessage({kind:"outline",items:headingsIn(message.text),revision},editorOrigin);
+    } else if (message.kind === "pageScale") {
+        setPreviewPageScale(message.value);
     } else if (message.kind === "layout") {
         const {left,right,alignment,indent} = message.settings || {};
         const style = document.documentElement.style;

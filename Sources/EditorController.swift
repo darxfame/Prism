@@ -66,6 +66,10 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     private(set) var isSourceReadOnly = false
     private(set) var sourceDecorations: SourceDecorations = []
     private let status = NSTextField(labelWithString: "")
+    private let zoomStatus = NSTextField(labelWithString: "Масштаб 100 %")
+    private let zoomControls = NSStackView()
+    private lazy var zoomMinus = makeZoomButton("−", help: "Уменьшить масштаб (⌘−)", action: #selector(lowerPageZoom))
+    private lazy var zoomPlus = makeZoomButton("+", help: "Увеличить масштаб (⌘=)", action: #selector(raisePageZoom))
     private var statusHeight: NSLayoutConstraint?
     private var compactPresentation = false
     var isRecordingMacro: Bool { recordingMacro }
@@ -249,11 +253,24 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         view.addSubview(status)
+        zoomStatus.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        zoomStatus.textColor = .secondaryLabelColor
+        zoomStatus.alignment = .center
+        let resetZoom = makeZoomButton("Сбросить", help: "Вернуть масштаб 100 % (⌘0)", action: #selector(resetPageZoom))
+        zoomControls.orientation = .horizontal
+        zoomControls.alignment = .centerY
+        zoomControls.spacing = 4
+        zoomControls.translatesAutoresizingMaskIntoConstraints = false
+        for item in [zoomMinus, zoomStatus, zoomPlus, resetZoom] { zoomControls.addArrangedSubview(item) }
+        view.addSubview(zoomControls)
         let statusHeight = status.heightAnchor.constraint(equalToConstant: 22)
         self.statusHeight = statusHeight
         NSLayoutConstraint.activate([
             status.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10),
-            status.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            status.trailingAnchor.constraint(equalTo: zoomControls.leadingAnchor, constant: -8),
+            zoomControls.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10),
+            zoomControls.centerYAnchor.constraint(equalTo: status.centerYAnchor),
+            zoomStatus.widthAnchor.constraint(equalToConstant: 94),
             status.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             statusHeight,
             split.topAnchor.constraint(equalTo: editorTop),
@@ -1277,6 +1294,7 @@ extension EditorController {
     func setCompactPresentation(_ active: Bool) {
         compactPresentation = active
         status.isHidden = active
+        zoomControls.isHidden = active
         statusHeight?.constant = active ? 0 : 22
         refreshTabComparison()
     }
@@ -2347,6 +2365,19 @@ extension EditorController {
         parent.beginSheet(sheet) { [weak self] _ in self?.historyWindow = nil }
     }
 
+    private func makeZoomButton(_ title: String, help: String, action: Selector) -> NSButton {
+        let button = NSButton(title: title, target: self, action: action)
+        button.bezelStyle = .inline
+        button.controlSize = .small
+        button.toolTip = help
+        button.setAccessibilityLabel(help)
+        return button
+    }
+
+    @objc private func lowerPageZoom() { changeZoom(-0.1) }
+    @objc private func raisePageZoom() { changeZoom(0.1) }
+    @objc private func resetPageZoom() { changeZoom(0) }
+
     func changeZoom(_ delta: CGFloat) {
         setZoom(delta == 0 ? 1 : zoom + delta)
     }
@@ -2401,6 +2432,9 @@ extension EditorController {
         let factor = min(2, max(0.7, level))
         guard factor != zoom else { return }
         zoom = factor
+        zoomStatus.stringValue = "Масштаб \(Int((zoom * 100).rounded())) %"
+        zoomMinus.isEnabled = zoom > 0.7
+        zoomPlus.isEnabled = zoom < 2
         sourceEditors.forEach { $0.font = .monospacedSystemFont(ofSize: 14 * zoom, weight: .regular) }
         applyTabWidth()
         preview.zoom(to: zoom)

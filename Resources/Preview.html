@@ -79,7 +79,18 @@
     img { max-width: 100%; height: auto; }
     main { scrollbar-width: thin; }
     .diagram { overflow: auto; margin: 0 0 .95em; }
-    .diagram img { display: block; margin-inline: auto; }
+    .diagram-tools { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin-bottom: .35rem; color: var(--muted); font-size: .82em; }
+    .diagram-tools button { font: inherit; color: var(--text); background: var(--code); border: 1px solid var(--edge);
+      border-radius: 4px; padding: .12em .65em; min-width: 2em; }
+    .diagram-tools button:disabled { opacity: .5; }
+    .diagram-tools output { font-variant-numeric: tabular-nums; min-width: 4ch; text-align: center; }
+    .diagram-view { overflow: auto; scrollbar-width: thin; }
+    .diagram-view img { display: block; margin-inline: auto; }
+    .diagram-view img[style] { max-width: none; }
+    @media print {
+      .diagram-tools { display: none; }
+      .diagram-view img[style] { max-width: 100%; }
+    }
     .diagram-error { color: var(--muted); font-size: .9em; margin-bottom: .35em; }
     .katex-display { overflow-x: auto; overflow-y: hidden; padding: .25em 0; }
     .task-list-item { list-style: none; }

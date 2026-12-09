@@ -120,7 +120,8 @@ final class PreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHa
             for (const link of copy.querySelectorAll('a[href]')) {
                 if (!/^(#|https?:|mailto:)/i.test(link.getAttribute('href'))) link.removeAttribute('href');
             }
-            for (const control of copy.querySelectorAll('.column-resize')) control.remove();
+            for (const control of copy.querySelectorAll('.column-resize, .row-resize, .diagram-tools')) control.remove();
+            for (const diagram of copy.querySelectorAll('.diagram-view img')) diagram.removeAttribute('style');
             for (const task of copy.querySelectorAll('input[type="checkbox"]')) task.disabled = true;
             const encoding = page.createElement('meta');
             encoding.setAttribute('charset', 'utf-8');
@@ -174,7 +175,10 @@ final class PreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHa
             ])
     }
 
-    func zoom(to level: CGFloat) { webView.pageZoom = level }
+    func zoom(to level: CGFloat) {
+        webView.pageZoom = level
+        if ready { evaluate("setPreviewPageScale(scale)", ["scale": level]) }
+    }
 
     func applyPalette(_ palette: ThemePalette, dark: Bool) {
         guard ready else { return }
@@ -195,6 +199,7 @@ final class PreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         ready = true
+        zoom(to: webView.pageZoom)
         onReady?()
     }
 

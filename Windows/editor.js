@@ -89,10 +89,12 @@ function createGroup(node,index) {
         input.setSelectionRange(position,position);
         input.scrollTop = Math.max(0,line*parseFloat(getComputedStyle(input).lineHeight)-input.clientHeight/3);
     }
+    function sendPageZoom() { if (ready) toPreview({kind:"pageScale",value:zoom.level}); }
+    window.addEventListener("prism-page-zoom",sendPageZoom);
     async function receive(event) {
         if (event.source !== frame.contentWindow || event.origin !== previewOrigin || !event.data) return;
         const msg = event.data;
-        if (msg.kind === "ready") { ready=true; reading.refresh(); render(true); return; }
+        if (msg.kind === "ready") { ready=true; sendPageZoom(); reading.refresh(); render(true); return; }
         if (node.hidden) return;
         if (msg.kind === "focus") { focusGroup(index); return; }
         if (msg.kind === "zoomWheel" && (msg.delta===-1 || msg.delta===1)) { zoom.wheel(msg.delta); return; }

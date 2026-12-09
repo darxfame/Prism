@@ -106,10 +106,11 @@ function createWorkspaceZoom() {
     if (!Number.isFinite(zoom)) zoom = 1.15;
     function setZoom(value) {
         zoom = Math.round(Math.min(2.5,Math.max(0.7,value))*100)/100;
-        $("zoom-reset").textContent = Math.round(zoom*100)+"%";
+        $("zoom-level").textContent = Math.round(zoom*100)+" %";
         $("zoom-in").disabled = zoom>=2.5;
         $("zoom-out").disabled = zoom<=0.7;
         void window.prism.zoom(zoom).catch(() => {});
+        window.dispatchEvent(new Event("prism-page-zoom"));
         localStorage.setItem(key,String(zoom));
     }
     function command(name) {
@@ -133,5 +134,5 @@ function createWorkspaceZoom() {
         wheel(Math.sign(event.deltaY));
     },{passive:false});
     setZoom(zoom);
-    return {command,wheel};
+    return {command,wheel,get level() { return zoom; }};
 }
