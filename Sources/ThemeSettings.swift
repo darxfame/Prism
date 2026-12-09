@@ -280,7 +280,8 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
     private var dark: Bool { mode.selectedSegment == 1 }
 
     init() {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 418),
+        let size = NSSize(width: 640, height: 418)
+        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init(window: panel)
         panel.title = "Настройки Prism"
@@ -293,8 +294,9 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
         panel.hidesOnDeactivate = true
         panel.delegate = self
 
-        let root = NSView()
-        window?.contentView = root
+        let root = NSView(frame: NSRect(origin: .zero, size: size))
+        panel.contentView = root
+        panel.contentMinSize = size
         sidebar.style = .sourceList
         sidebar.headerView = nil
         sidebar.rowHeight = 28
@@ -310,23 +312,26 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
         navigation.hasVerticalScroller = true
         navigation.autohidesScrollers = true
         let divider = NSBox()
-        divider.boxType = .separator
+        // A system separator has a fixed one-point height, not a vertical rule.
+        divider.boxType = .custom
+        divider.borderWidth = 0
+        divider.fillColor = .separatorColor
         pages.tabViewType = .noTabsNoBorder
-        let layout = NSStackView(views: [navigation, divider, pages])
-        layout.alignment = .top
-        layout.spacing = 0
-        layout.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(layout)
+        for column in [navigation, divider, pages] as [NSView] {
+            column.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(column)
+            NSLayoutConstraint.activate([
+                column.topAnchor.constraint(equalTo: root.topAnchor),
+                column.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+            ])
+        }
         NSLayoutConstraint.activate([
-            layout.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            layout.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            layout.topAnchor.constraint(equalTo: root.topAnchor),
-            layout.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            navigation.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             navigation.widthAnchor.constraint(equalToConstant: 168),
-            navigation.heightAnchor.constraint(equalTo: layout.heightAnchor),
+            divider.leadingAnchor.constraint(equalTo: navigation.trailingAnchor),
             divider.widthAnchor.constraint(equalToConstant: 1),
-            divider.heightAnchor.constraint(equalTo: layout.heightAnchor),
-            pages.heightAnchor.constraint(equalTo: layout.heightAnchor)
+            pages.leadingAnchor.constraint(equalTo: divider.trailingAnchor),
+            pages.trailingAnchor.constraint(equalTo: root.trailingAnchor)
         ])
 
         addPage(.general, controls: [closeTab, detail("Если выключено, красная кнопка завершает Prism.")])
