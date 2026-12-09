@@ -15,7 +15,7 @@ build: $(BUILD_DIR)/prism-build.stamp
 $(BUILD_DIR)/prism-build.stamp: $(SOURCES) $(RESOURCES) Info.plist LICENSE Makefile Tools/PrismClassicPluginHost.cpp $(BUILD_DIR)/Java/bin/java
 	mkdir -p "$(BUILD_DIR)/ModuleCache" "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
 	$(SWIFTC) $(SOURCES) -o "$(APP)/Contents/MacOS/ReadWrite"
-	xcrun clang++ -std=c++20 -Wall -Wextra -target $(ARCH)-apple-macosx$(MIN_MACOS) Tools/PrismClassicPluginHost.cpp -o "$(APP)/Contents/MacOS/PrismClassicPluginHost"
+	xcrun clang++ -std=c++20 -Wall -Wextra -target $(ARCH)-apple-macosx$(MIN_MACOS) Tools/PrismClassicPluginHost.cpp -lsandbox -o "$(APP)/Contents/MacOS/PrismClassicPluginHost"
 	codesign --force --sign - "$(APP)/Contents/MacOS/PrismClassicPluginHost"
 	cp Info.plist "$(APP)/Contents/Info.plist"
 	cp LICENSE "$(APP)/Contents/Resources/LICENSE"

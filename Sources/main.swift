@@ -21,6 +21,7 @@ if CommandLine.arguments.dropFirst().first == AppUpdate.helperArgument {
 
 final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenuDelegate {
     private var editor: EditorController? {
+        if let contextSource, let owner = contextSource.contextCommandOwner { return owner }
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
             if let split = (window as? DocumentWindow)?.splitWorkspace, split.rightHasFocus {
                 return split.selectedRight?.ownEditor
@@ -32,9 +33,18 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var historyCleanup: Timer?
     private var diskRefresh: Timer?
     private var themeSettings: ThemeSettings?
+    private var shortcutBindings: ShortcutBindings?
+    private weak var contextSource: DocumentEditor?
+    private let sourceMenuPreferences = SourceContextMenu()
+    private var sourceMenuSettings: SourceContextMenuSettings?
+    private var sourcePrintSettings: SourcePrintSettings?
+    private var shortcutSettings: ShortcutSettings?
     private var shortcutHelp: ShortcutHelp?
+    private var commandPalette: EditorActionPalette?
     private var workspaceSearch: WorkspaceSearchWindow?
     private var workspaceFiles: WorkspaceFilesWindow?
+    private let projectStore = WorkspaceProjectStore()
+    private var projectsWindow: WorkspaceProjectsWindow?
     private weak var jsonMenuItem: NSMenuItem?
     private weak var sqlMenuItem: NSMenuItem?
     private weak var closingDocument: TextDocument?
@@ -43,12 +53,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var updateTimer: Timer?
     private let lastDocument = LastDocument()
     private let editorExtensions = EditorExtensionStore()
+    private let classicLibraries = ClassicPluginRegistry()
     private var runningClassicPlugin = false
+    private var restoringEditorSession = false
     private weak var extensionsMenu: NSMenu?
     private weak var macrosMenu: NSMenu?
     private weak var restoreSessionMenu: NSMenu?
     private weak var tabListMenu: NSMenu?
-    private var documentWindow: DocumentWindow? { (NSApp.keyWindow ?? NSApp.mainWindow) as? DocumentWindow }
+    private var documentWindow: DocumentWindow? {
+        (contextSource?.window ?? NSApp.keyWindow ?? NSApp.mainWindow) as? DocumentWindow
+    }
     private var focusedDocument: NSDocument? {
         if let documentWindow {
             if let split = documentWindow.splitWorkspace, split.rightHasFocus {
@@ -100,12 +114,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             command("Сохранить", #selector(saveInWorkspace(_:)), "s"),
             command("Сохранить как…", #selector(saveAsInWorkspace(_:)), "S"),
             command("Обновить с диска", #selector(reloadFile), "r", option: true),
+            command("Сравнить с диском…", #selector(compareWithDisk), ""),
             command("Открыть рабочую папку…", #selector(openWorkspaceFiles), ""),
+            command("Проекты…", #selector(showWorkspaceProjects), ""),
+            command("Восстановить черновики…", #selector(restoreRecoveryDrafts), ""),
             command("Сохранить набор открытых файлов…", #selector(saveEditorSession), ""),
             command("Добавить текущую вкладку к Diff", #selector(markTabForComparison), ""),
             command("Сравнить открытые файлы…", #selector(compareDocuments), "d", shift: true),
             command("Экспортировать Markdown в HTML…", #selector(exportHTML), ""),
             command("Печать…", #selector(printInWorkspace(_:)), "p"),
+            command("Настройки печати исходника…", #selector(openSourcePrintSettings), ""),
             command("Закрыть вкладку", #selector(closeMainDocument), "w"),
             command("Открыть последнюю закрытую вкладку", #selector(reopenClosedTab), "t", option: true),
             command("Показать текущий файл в Finder", #selector(revealFileInFinder), "")
@@ -138,6 +156,28 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         let comments = NSMenuItem(title: "Комментарии", action: nil, keyEquivalent: "")
         let cases = NSMenuItem(title: "Изменить регистр", action: nil, keyEquivalent: "")
         let bookmarks = NSMenuItem(title: "Закладки", action: nil, keyEquivalent: "")
+        let colorMarks = NSMenuItem(title: "Цветные метки", action: nil, keyEquivalent: "")
+        let marksMenu = NSMenu(title: colorMarks.title)
+        let markSelected = NSMenuItem(title: "Отметить выделение", action: nil, keyEquivalent: "")
+        let markSelectedMenu = NSMenu(title: markSelected.title)
+        for color in SearchMarkColor.allCases {
+            let item = command(color.title, #selector(markSelectedText(_:)), "")
+            item.tag = color.rawValue
+            markSelectedMenu.addItem(item)
+        }
+        markSelected.submenu = markSelectedMenu
+        marksMenu.addItem(markSelected)
+        marksMenu.addItem(command("Копировать отмеченный текст", #selector(copySearchMarks), ""))
+        marksMenu.addItem(command("Следующая метка", #selector(nextSearchMark), ""))
+        marksMenu.addItem(command("Предыдущая метка", #selector(previousSearchMark), ""))
+        marksMenu.addItem(.separator())
+        for color in SearchMarkColor.allCases {
+            let entry = command("Очистить: " + color.title.lowercased(), #selector(clearSearchMarkColor(_:)), "")
+            entry.tag = color.rawValue
+            marksMenu.addItem(entry)
+        }
+        marksMenu.addItem(command("Очистить все цветные метки", #selector(clearAllSearchMarks), ""))
+        colorMarks.submenu = marksMenu
         let selections = NSMenuItem(title: "Несколько выделений", action: nil, keyEquivalent: "")
         let searchResultKey = String(UnicodeScalar(NSF4FunctionKey)!)
         let nextFileResult = command("Следующий результат поиска в файлах", #selector(nextSearchFileResult), searchResultKey)
@@ -155,7 +195,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             command("Вставить шаблон Markdown…", #selector(templates), "m", shift: true),
             command("Проверить скобки…", #selector(checkBrackets), "b", shift: true),
             lines, insert,
-            comments, bookmarks,
+            comments, bookmarks, colorMarks,
             command("Перейти к парной скобке", #selector(jumpToBracket), "]", shift: true, option: true),
             command("Выделить содержимое скобок", #selector(selectInsideBrackets), ""),
             command("Перейти к строке…", #selector(goToLine), "l"),
@@ -163,11 +203,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             command("Преобразовать окончания строк в CRLF", #selector(convertToCRLF), ""),
             command("Преобразовать окончания строк в CR (старые Mac)", #selector(convertToCR), ""),
             selections,
+            command("Отметить начало выделения", #selector(selectBetweenPoints), "b", option: true),
+            command("Отметить начало прямоугольника", #selector(selectColumnBetweenPoints), "b", shift: true, option: true),
             command("Преобразовать выделение в столбец", #selector(selectColumn), ""),
             command("Редактор столбца…", #selector(columnEditor), ""),
             cases,
             command("Найти…", #selector(findText), "f"),
             command("Найти и заменить…", #selector(findAndReplace), "f", option: true),
+            command("Поиск по диапазону символов…", #selector(findInCharacterRange), ""),
             command("Поиск и замена в файлах…", #selector(findInFiles), "f", shift: true, option: true),
             nextFileResult, previousFileResult,
             command("Следующее совпадение", #selector(nextResult), "g"),
@@ -275,17 +318,29 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             item.submenu = submenu
             return item
         }
+        let sourceSymbols = NSMenu(title: "Служебные символы")
+        sourceSymbols.addItem(command("Пробелы, табуляция и концы строк", #selector(toggleInvisibleCharacters), ""))
+        sourceSymbols.addItem(command("Пробелы и табуляция", #selector(toggleWhitespaceMarkers), ""))
+        sourceSymbols.addItem(command("Концы строк (LF, CRLF, CR)", #selector(toggleLineEndingMarkers), ""))
+        let symbols = NSMenuItem(title: sourceSymbols.title, action: nil, keyEquivalent: "")
+        symbols.submenu = sourceSymbols
         addMenu("Вид", [
+            command("Палитра команд…", #selector(showCommandPalette), "p", shift: true),
+            .separator(),
             command("Чтение", #selector(readMode), "1"),
             command("Исходник", #selector(sourceMode), "2"),
             command("Редактор и предпросмотр рядом", #selector(sideMode), "3"),
             command("Предпросмотр снизу", #selector(bottomMode), "4"),
             command("Поменять панели местами", #selector(swapPanes), "3", shift: true),
             command("Разделить рабочую область", #selector(toggleWorkspaceSplit), ""),
+            command("Связать вертикальную прокрутку исходников", #selector(toggleVerticalScrollSync), ""),
+            command("Связать горизонтальную прокрутку исходников", #selector(toggleHorizontalScrollSync), ""),
+            command("Переносить длинные строки", #selector(toggleSourceWrap), ""),
             command("Две панели одного файла", #selector(toggleSourceSplit), ""),
             command("Показать панель инструментов", #selector(toolbar), "t", shift: true),
             .separator(),
             command("Оглавление", #selector(outline), "o", shift: true),
+            command("Сводка документа…", #selector(showDocumentStatistics), ""),
             command("История версий", #selector(history), "h", shift: true),
             command("Записывать историю версий", #selector(toggleVersionRecording), ""),
             command("Исключить файл из истории", #selector(toggleHistoryExclusion), ""),
@@ -297,7 +352,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             foldLevels("Развернуть уровень", #selector(unfoldSourceLevel(_:))),
             command("Скрыть выбранные строки", #selector(hideSourceLines), ""),
             command("Показать скрытые строки", #selector(showHiddenSourceLines), ""),
-            command("Непечатаемые символы", #selector(toggleInvisibleCharacters), ""),
+            symbols,
+            command("Направляющие отступов", #selector(toggleIndentGuides), ""),
             command("Только чтение для этой вкладки", #selector(toggleReadOnly), ""),
             command("Наблюдать за файлом (только чтение)", #selector(toggleFollowFile), ""),
             command("Подсветка исходника", #selector(highlighting), "l", shift: true),
@@ -308,6 +364,26 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             command("Увеличить текст", #selector(zoomIn), "="),
             command("Уменьшить текст", #selector(zoomOut), "-"),
             command("Исходный масштаб", #selector(resetZoom), "0")
+        ])
+        func languageItem(_ language: SourceLanguage) -> NSMenuItem {
+            let item = command(language.title, #selector(chooseSourceLanguage(_:)), "")
+            item.representedObject = language.rawValue
+            return item
+        }
+        func languageGroup(_ title: String, _ languages: [SourceLanguage]) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let group = NSMenu(title: title)
+            languages.map(languageItem).forEach(group.addItem)
+            item.submenu = group
+            return item
+        }
+        addMenu("Язык", [
+            languageItem(.automatic), languageItem(.plain), .separator(),
+            languageItem(.markdown), languageItem(.json), languageItem(.sql),
+            languageGroup("Разметка и конфигурация", [.html, .xml, .css, .yaml, .toml, .ini]),
+            languageGroup("Программирование", [.swift, .javascript, .typescript, .python, .ruby, .shell,
+                                                .kotlin, .java, .c, .cpp, .csharp, .go, .rust]),
+            .separator(), command("Проверять правописание", #selector(toggleSourceSpelling), "")
         ])
         addMenu("JSON", [
             command("Дерево объектов…", #selector(jsonTree), "j", shift: true),
@@ -353,7 +429,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         preferences.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         let styles = command("Цвета и оформление…", #selector(openAppearanceSettings), "")
         styles.image = NSImage(systemSymbolName: "paintpalette", accessibilityDescription: nil)
-        addMenu("Настройки", [preferences, styles])
+        addMenu("Настройки", [preferences, styles,
+                              command("Сочетания клавиш…", #selector(openShortcutSettings), ""),
+                              command("Контекстное меню исходника…", #selector(openSourceMenuSettings), "")])
         let macroMenu = addMenu("Макрос", [])
         macrosMenu = macroMenu
         macroMenu.delegate = self
@@ -379,6 +457,20 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             closeTabsMenu.addItem(item)
         }
         closeTabs.submenu = closeTabsMenu
+        let sortTabs = NSMenuItem(title: "Сортировать вкладки", action: nil, keyEquivalent: "")
+        let sortTabsMenu = NSMenu(title: sortTabs.title)
+        for criterion in TabSort.allCases {
+            let item = NSMenuItem(title: criterion.title, action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: criterion.title)
+            for (direction, multiplier) in [("По возрастанию", 1), ("По убыванию", -1)] {
+                let action = command(direction, #selector(sortCurrentTabs(_:)), "")
+                action.tag = criterion.rawValue * multiplier
+                submenu.addItem(action)
+            }
+            item.submenu = submenu
+            sortTabsMenu.addItem(item)
+        }
+        sortTabs.submenu = sortTabsMenu
         let windows = addMenu("Окно", [
             item("Свернуть", #selector(NSWindow.miniaturize(_:)), "m"),
             command("Развернуть или восстановить", #selector(zoomWorkspaceWindow(_:)), ""),
@@ -387,7 +479,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             item("Объединить окна", #selector(NSWindow.mergeAllWindows(_:))),
             command("Вкладку в новое окно", #selector(detachCurrentTab), ""),
             command("Плавные вкладки", #selector(togglePrismTabs), ""),
-            tabsItem, closeTabs, .separator(),
+            tabsItem, sortTabs,
+            command("Перенести вкладку в другую группу", #selector(moveTabToOtherGroup), ""),
+            closeTabs, .separator(),
             command("Поверх других окон", #selector(toggleAlwaysOnTop), ""),
             postIt
         ])
@@ -396,6 +490,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             command("Горячие клавиши", #selector(showShortcuts), "/")
         ])
         NSApp.mainMenu = menu
+        shortcutBindings = ShortcutBindings(menu: menu)
         updateDocumentMenus()
         NotificationCenter.default.addObserver(self, selector: #selector(rememberMainDocument(_:)),
                                                name: NSWindow.didBecomeMainNotification, object: nil)
@@ -404,8 +499,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     func applicationDidFinishLaunching(_ notification: Notification) {
         ThemePalette.applyAppearance()
         VersionHistory.shared.purge()
+        DraftRecovery.shared.collectExpired()
         historyCleanup = Timer.scheduledTimer(withTimeInterval: 1800, repeats: true) { _ in
             VersionHistory.shared.purge()
+            DraftRecovery.shared.collectExpired()
         }
         diskRefresh = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             for case let document as TextDocument in NSDocumentController.shared.documents {
@@ -496,6 +593,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        for case let document as TextDocument in NSDocumentController.shared.documents { document.flushRecoveryDraft() }
+        DraftRecovery.shared.flush()
         if let url = closingDocument?.fileURL { lastDocument.remember(url) }
         do {
             try pendingUpdate?.scheduleAfterQuit()
@@ -505,16 +604,48 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if [#selector(openHex), #selector(openNotepadPluginCatalog), #selector(openClassicPluginCatalog)].contains(item.action) {
+        if item.action == #selector(openSourcePrintSettings) { return true }
+        if [#selector(openShortcutSettings), #selector(openSourceMenuSettings)].contains(item.action) {
+            return shortcutBindings != nil
+        }
+        if item.action == #selector(showCommandPalette) {
+            return documentWindow != nil && documentWindow?.attachedSheet == nil
+        }
+        if item.action == #selector(markSelectedText(_:)) { return editor?.hasSourceSelection == true }
+        if [#selector(nextSearchMark), #selector(previousSearchMark), #selector(copySearchMarks),
+            #selector(clearAllSearchMarks), #selector(clearSearchMarkColor(_:))].contains(item.action) {
+            return editor?.hasSearchMarks == true
+        }
+        if item.action == #selector(selectBetweenPoints) {
+            item.title = editor?.isSelectionAnchorSet(column: false) == true
+                ? "Отметить конец выделения" : "Отметить начало выделения"
+        }
+        if item.action == #selector(selectColumnBetweenPoints) {
+            item.title = editor?.isSelectionAnchorSet(column: true) == true
+                ? "Отметить конец прямоугольника" : "Отметить начало прямоугольника"
+        }
+        if [#selector(openHex), #selector(openNotepadPluginCatalog), #selector(openClassicPluginCatalog),
+            #selector(inspectClassicPlugin), #selector(showClassicPluginCompatibility),
+            #selector(addClassicLibrary), #selector(removeClassicLibrary(_:)), #selector(inspectListedClassicLibrary(_:))].contains(item.action) {
             return true
         }
         if item.action == #selector(findText), (NSApp.keyWindow ?? NSApp.mainWindow) is HexWindow { return true }
-        if item.action == #selector(runClassicPlugin) {
+        if [#selector(runClassicPlugin), #selector(runListedClassicLibrary(_:))].contains(item.action) {
             return !runningClassicPlugin && editor?.isSourceEditable == true && documentWindow?.attachedSheet == nil
         }
         if [#selector(newInWorkspace(_:)), #selector(openInWorkspace(_:))].contains(item.action) { return true }
         if [#selector(saveInWorkspace(_:)), #selector(saveAsInWorkspace(_:)), #selector(printInWorkspace(_:))].contains(item.action) {
             return focusedDocument != nil && (documentWindow?.splitWorkspace?.rightHasFocus != true || editor != nil)
+        }
+        if item.action == #selector(toggleVerticalScrollSync) || item.action == #selector(toggleHorizontalScrollSync) {
+            let vertical = item.action == #selector(toggleVerticalScrollSync)
+            guard let workspace = documentWindow?.splitWorkspace else { item.state = .off; return false }
+            item.state = (vertical ? workspace.syncVertical : workspace.syncHorizontal) ? .on : .off
+            return workspace.canSyncScroll(vertical: vertical)
+        }
+        if item.action == #selector(toggleSourceWrap) {
+            item.state = editor?.wrapsSourceLines == true ? .on : .off
+            return editor?.workspaceSource != nil
         }
         if item.action == #selector(toggleWorkspaceSplit) {
             item.state = documentWindow?.splitWorkspace != nil ? .on : .off
@@ -532,6 +663,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
         if item.action == #selector(activateListedTab(_:)) { return item.representedObject is DocumentWindow }
         if item.action == #selector(closeSavedTabs(_:)) { return !closableTabs(in: item.tag).isEmpty }
+        if item.action == #selector(sortCurrentTabs(_:)) {
+            guard let host = documentWindow, host.attachedSheet == nil, let tabs = host.prismTabs else { return false }
+            if let split = host.splitWorkspace, split.rightHasFocus { return split.rightWindows.count > 1 }
+            return tabs.windows.count > 1
+        }
+        if item.action == #selector(moveTabToOtherGroup) {
+            guard let host = documentWindow, let split = host.splitWorkspace else { return false }
+            item.title = split.rightHasFocus ? "Перенести вкладку в левую группу" : "Перенести вкладку в правую группу"
+            return split.canMoveTab(host.focusedDocumentWindow)
+        }
         if item.action == #selector(togglePrismTabs) {
             item.state = documentWindow?.prismTabs != nil ? .on : .off
             return documentWindow?.isPostIt == false && documentWindow?.attachedSheet == nil
@@ -560,8 +701,10 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             return editor?.canReplayMacro == true
         }
         if item.action == #selector(removeMacro(_:)) { return true }
-        if item.action == #selector(toggleInvisibleCharacters) {
-            item.state = editor?.showsInvisibleCharacters == true ? .on : .off
+        if let action = item.action, let group = sourceDecoration(for: action) {
+            guard let editor else { return false }
+            let enabled = editor.sourceDecorations.intersection(group)
+            item.state = enabled.isEmpty ? .off : enabled == group ? .on : .mixed
         }
         if item.action == #selector(toggleReadOnly) {
             item.state = editor?.isSourceReadOnly == true ? .on : .off
@@ -596,9 +739,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             return workspaceSearch?.canNavigateResults == true
         }
         if item.action == #selector(openWithEncoding(_:)) { return true }
-        if item.action == #selector(openWorkspaceFiles) { return true }
+        if item.action == #selector(openWorkspaceFiles) || item.action == #selector(showWorkspaceProjects) { return true }
+        if item.action == #selector(restoreRecoveryDrafts) { return documentWindow?.attachedSheet == nil }
         if item.action == #selector(restoreEditorSession(_:)) { return true }
-        if item.action == #selector(reloadFile) { return editor?.hasFileOnDisk == true }
+        if [#selector(reloadFile), #selector(compareWithDisk)].contains(item.action) {
+            return editor?.hasFileOnDisk == true
+        }
         if item.action == #selector(exportHTML) { return editor?.isMarkdownDocument == true }
         if item.action == #selector(openProject) { return true }
         if item.action == #selector(checkForUpdates) { return !checkingForUpdates }
@@ -628,6 +774,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         if let action = item.action, markdownCommands.contains(action) { return editor?.isMarkdownDocument == true }
         if item.action == #selector(lineNumbers) {
             item.state = editor?.showsLineNumbers == true ? .on : .off
+        }
+        if item.action == #selector(chooseSourceLanguage(_:)) {
+            guard let editor, let value = item.representedObject as? String else { return false }
+            item.state = editor.sourceLanguage.rawValue == value ? .on : .off
+            return true
+        }
+        if item.action == #selector(toggleSourceSpelling) {
+            guard let editor else { return false }
+            item.state = editor.sourceSpellChecking ? .on : .off
+            return true
         }
         if item.action == #selector(highlighting) {
             item.state = editor?.syntaxHighlightingEnabled == true ? .on : .off
@@ -708,10 +864,27 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             }
             return
         }
-        add("Официальный каталог Notepad++…", #selector(openNotepadPluginCatalog), to: menu)
-        add("Каталог сборок Classic для macOS…", #selector(openClassicPluginCatalog), to: menu)
-        menu.addItem(.separator())
         add("Запустить плагин Classic для macOS…", #selector(runClassicPlugin), to: menu)
+        let local = NSMenu(title: "Мои библиотеки Classic")
+        add("Добавить библиотеку в список…", #selector(addClassicLibrary), to: local)
+        let libraries = classicLibraries.libraries()
+        if !libraries.isEmpty { local.addItem(.separator()) }
+        for library in libraries {
+            let entry = NSMenuItem(title: library.lastPathComponent, action: nil, keyEquivalent: "")
+            entry.toolTip = library.path
+            let commands = NSMenu(title: entry.title)
+            add("Запустить…", #selector(runListedClassicLibrary(_:)), value: library, to: commands)
+            add("Проверить без запуска", #selector(inspectListedClassicLibrary(_:)), value: library, to: commands)
+            commands.addItem(.separator())
+            add("Убрать из списка", #selector(removeClassicLibrary(_:)), value: library, to: commands)
+            entry.submenu = commands
+            local.addItem(entry)
+        }
+        let libraryMenu = NSMenuItem(title: local.title, action: nil, keyEquivalent: "")
+        libraryMenu.submenu = local
+        menu.addItem(libraryMenu)
+        add("Проверить библиотеку без запуска…", #selector(inspectClassicPlugin), to: menu)
+        menu.addItem(.separator())
         add("Установить расширение Prism…", #selector(installEditorExtension), to: menu)
         let manifests = editorExtensions.list()
         for manifest in manifests {
@@ -725,6 +898,14 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             parent.submenu = submenu
             menu.addItem(parent)
         }
+        menu.addItem(.separator())
+        add("Совместимость плагинов…", #selector(showClassicPluginCompatibility), to: menu)
+        let catalogs = NSMenu(title: "Каталоги плагинов")
+        add("Nextpad++ для macOS", #selector(openClassicPluginCatalog), to: catalogs)
+        add("Notepad++ для Windows", #selector(openNotepadPluginCatalog), to: catalogs)
+        let catalogMenu = NSMenuItem(title: catalogs.title, action: nil, keyEquivalent: "")
+        catalogMenu.submenu = catalogs
+        menu.addItem(catalogMenu)
     }
 
     @objc private func convertText(_ item: NSMenuItem) {
@@ -824,69 +1005,153 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         catch { showExtensionError(error) }
     }
 
-    @objc private func runClassicPlugin() {
-        guard !runningClassicPlugin, let editor, let window = documentWindow, window.attachedSheet == nil else { return }
-        let snapshot: ClassicPlugin.Snapshot
-        do { snapshot = try editor.classicPluginSnapshot() }
-        catch { showExtensionError(error); return }
-
-        let picker = NSOpenPanel()
-        picker.canChooseDirectories = false
-        picker.allowedContentTypes = [.init(filenameExtension: "dylib") ?? .data]
-        picker.message = "Выберите локальный плагин для Notepad++ Classic на macOS. Библиотеки Windows (.dll) не поддерживаются."
-        picker.beginSheetModal(for: window) { [weak self, weak editor, weak window] response in
-            guard let self, let editor, let window, response == .OK,
-                  let url = picker.url?.resolvingSymlinksInPath(), url.pathExtension.lowercased() == "dylib" else { return }
-            DispatchQueue.main.async {
-                let trust = NSAlert()
-                trust.alertStyle = .warning
-                trust.messageText = "Разрешить запуск «\(url.lastPathComponent)»?"
-                let scope = editor.hasSourceSelection ? "выделенный текст" : "весь открытый документ"
-                trust.informativeText = "Плагин получит \(scope); команда Document обрабатывает весь документ. Это нативный код: отдельный процесс защищает окно Prism от сбоя, но не ограничивает доступ библиотеки к файлам и сети. Продолжайте только для доверенного файла."
-                trust.addButton(withTitle: "Отмена")
-                trust.addButton(withTitle: "Разрешить")
-                trust.beginSheetModal(for: window) { response in
-                    guard response == .alertSecondButtonReturn else { return }
-                    DispatchQueue.main.async {
-                        self.chooseClassicCommand(in: ClassicPlugin(library: url), snapshot: snapshot, editor: editor, window: window)
-                    }
-                }
-            }
+    private func showPluginInformation(_ alert: NSAlert) {
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow, window.attachedSheet == nil {
+            alert.beginSheetModal(for: window) { _ in }
+        } else {
+            alert.runModal()
         }
     }
 
-    private func chooseClassicCommand(in plugin: ClassicPlugin, snapshot: ClassicPlugin.Snapshot,
-                                      editor: EditorController, window: NSWindow) {
+    private func chooseLocalClassicBinary(_ message: String, librariesOnly: Bool,
+                                          completion: @escaping (URL) -> Void) {
+        let picker = NSOpenPanel()
+        picker.canChooseDirectories = false
+        if librariesOnly { picker.allowedContentTypes = [.init(filenameExtension: "dylib") ?? .data] }
+        picker.message = message
+        let finished: (NSApplication.ModalResponse) -> Void = { result in
+            guard result == .OK, let url = picker.url?.standardizedFileURL else { return }
+            DispatchQueue.main.async { completion(url) }
+        }
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow, window.attachedSheet == nil {
+            picker.beginSheetModal(for: window, completionHandler: finished)
+        } else {
+            picker.begin(completionHandler: finished)
+        }
+    }
+
+    @objc private func inspectClassicPlugin() {
+        chooseLocalClassicBinary("Prism прочитает только заголовок. Код библиотеки не будет выполнен.",
+                                 librariesOnly: false) { [weak self] url in self?.showClassicInspection(of: url) }
+    }
+
+    @objc private func inspectListedClassicLibrary(_ item: NSMenuItem) {
+        guard let url = item.representedObject as? URL else { return }
+        showClassicInspection(of: url)
+    }
+
+    private func showClassicInspection(of url: URL) {
+        Task { @MainActor in
+            let alert = NSAlert()
+            do {
+                let report = try await Task.detached(priority: .userInitiated) { try ClassicPluginBinary.inspect(url) }.value
+                alert.messageText = url.lastPathComponent
+                let extensionNote = url.pathExtension.lowercased() == "dylib" ? "" : " Для запуска Prism принимает файлы .dylib."
+                alert.informativeText = report.description + extensionNote
+            } catch {
+                alert.messageText = "Формат плагина не подходит"
+                alert.informativeText = error.localizedDescription
+            }
+            showPluginInformation(alert)
+        }
+    }
+
+    @objc private func addClassicLibrary() {
+        chooseLocalClassicBinary("Prism сохранит только ссылку на локальную библиотеку. Она не будет загружена.",
+                                 librariesOnly: true) { [weak self] url in
+            guard let self else { return }
+            do {
+                let added = try self.classicLibraries.add(url)
+                let alert = NSAlert()
+                alert.messageText = added ? "Ссылка добавлена" : "Библиотека уже в списке"
+                alert.informativeText = "Найдёте её в «Плагины → Мои библиотеки Classic». Библиотека не запускалась."
+                self.showPluginInformation(alert)
+            } catch { self.showPluginInformation(NSAlert(error: error)) }
+        }
+    }
+
+    @objc private func removeClassicLibrary(_ item: NSMenuItem) {
+        guard let url = item.representedObject as? URL else { return }
+        classicLibraries.remove(url)
+    }
+
+    @objc private func showClassicPluginCompatibility() {
+        let alert = NSAlert()
+        alert.messageText = "Какие плагины поддерживает Prism"
+        alert.informativeText = """
+            • Расширения Prism: декларативные .prismplugin.
+            • Notepad++ Classic для macOS: экспериментальный запуск отдельных текстовых команд из .dylib. Проверены URL Encode/Decode, Reverse Lines (Document и Selection), форматирование и сжатие JSON в JsonTools. Другие команды и панели не поддерживаются.
+            • Официальные плагины Notepad++ для Windows: .dll не поддерживаются.
+
+            Каталог не является списком совместимости. Проверка заголовка не запускает код и не проверяет подпись или ABI. Запуск требует отдельного доверия. Prism ограничивает доступ плагина к файлам и сети.
+            """
+        showPluginInformation(alert)
+    }
+
+    @objc private func runClassicPlugin() {
+        guard !runningClassicPlugin, let editor, let window = documentWindow, window.attachedSheet == nil else { return }
+        chooseLocalClassicBinary("Выберите доверенную библиотеку Notepad++ Classic для macOS.",
+                                 librariesOnly: true) { [weak self, weak editor, weak window] url in
+            guard let editor, let window else { return }
+            self?.requestClassicPluginRun(url, editor: editor, window: window)
+        }
+    }
+
+    @objc private func runListedClassicLibrary(_ item: NSMenuItem) {
+        guard let url = item.representedObject as? URL, let editor, let window = documentWindow else { return }
+        requestClassicPluginRun(url, editor: editor, window: window)
+    }
+
+    private func requestClassicPluginRun(_ url: URL, editor: EditorController, window: NSWindow) {
+        guard !runningClassicPlugin, window.attachedSheet == nil else { return }
+        let snapshot: ClassicPlugin.Snapshot
+        do { snapshot = try editor.classicPluginSnapshot() }
+        catch { showPluginInformation(NSAlert(error: error)); return }
         runningClassicPlugin = true
         Task { @MainActor [weak self, weak editor, weak window] in
             guard let self else { return }
             defer { self.runningClassicPlugin = false }
             do {
-                let commands = try await Task.detached(priority: .userInitiated) { try plugin.commands() }.value
+                let checked = try await Task.detached(priority: .userInitiated) { try ClassicPluginBinary.inspect(url) }.value
                 guard let editor, let window, window.isVisible, window.attachedSheet == nil else { return }
-                let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 340, height: 27))
-                picker.addItems(withTitles: commands.map(\.label))
-                let alert = NSAlert()
-                alert.messageText = "Команда плагина Classic"
-                alert.accessoryView = picker
-                alert.addButton(withTitle: "Выполнить")
-                alert.addButton(withTitle: "Отмена")
-                let response = await alert.beginSheetModal(for: window)
-                guard response == .alertFirstButtonReturn, commands.indices.contains(picker.indexOfSelectedItem) else { return }
-                let command = commands[picker.indexOfSelectedItem]
-                let target = command.label == "Document"
-                    ? ClassicPlugin.Snapshot(source: snapshot.source,
-                                             range: NSRange(location: 0, length: snapshot.source.utf16.count),
-                                             input: snapshot.source) : snapshot
-                let result = try await Task.detached(priority: .userInitiated) { try plugin.apply(command, to: target.input) }.value
-                guard window.isVisible, window.windowController?.document != nil else { return }
-                try editor.applyClassicPlugin(result, to: target)
+                let trust = NSAlert()
+                trust.alertStyle = .warning
+                trust.messageText = "Разрешить запуск «\(url.lastPathComponent)»?"
+                trust.informativeText = "Prism загрузит библиотеку, чтобы показать команды. До выбора команды текст не передаётся. Библиотека работает в отдельном процессе без доступа к сети и вашим файлам вне временной папки."
+                trust.addButton(withTitle: "Отмена")
+                trust.addButton(withTitle: "Разрешить")
+                let decision = await trust.beginSheetModal(for: window)
+                guard decision == .alertSecondButtonReturn, window.isVisible else { return }
+                let plugin = ClassicPlugin(library: url, approvedBinary: checked.identity)
+                try await self.chooseClassicCommand(in: plugin, snapshot: snapshot, editor: editor, window: window)
             } catch {
                 guard let window, window.isVisible else { return }
                 if window.attachedSheet == nil { NSAlert(error: error).beginSheetModal(for: window) { _ in } }
-                else { self.showExtensionError(error) }
+                else { self.showPluginInformation(NSAlert(error: error)) }
             }
         }
+    }
+
+    @MainActor private func chooseClassicCommand(in plugin: ClassicPlugin, snapshot: ClassicPlugin.Snapshot,
+                                                editor: EditorController, window: NSWindow) async throws {
+        let commands = try await Task.detached(priority: .userInitiated) { try plugin.commands() }.value
+        guard window.isVisible, window.attachedSheet == nil else { return }
+        try editor.validateClassicPluginSnapshot(snapshot)
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 365, height: 27))
+        picker.addItems(withTitles: commands.map { snapshot.actionTitle(for: $0) })
+        let alert = NSAlert()
+        alert.messageText = "Действие плагина «\(plugin.library.deletingPathExtension().lastPathComponent)»"
+        alert.accessoryView = picker
+        alert.addButton(withTitle: "Выполнить")
+        alert.addButton(withTitle: "Отмена")
+        let response = await alert.beginSheetModal(for: window)
+        guard response == .alertFirstButtonReturn, commands.indices.contains(picker.indexOfSelectedItem) else { return }
+        let command = commands[picker.indexOfSelectedItem]
+        let target = snapshot.target(for: command)
+        try editor.validateClassicPluginSnapshot(target)
+        let result = try await Task.detached(priority: .userInitiated) { try plugin.apply(command, to: target.input) }.value
+        guard window.isVisible, window.windowController?.document != nil else { return }
+        try editor.applyClassicPlugin(result, to: target)
     }
 
     @objc private func openNotepadPluginCatalog() {
@@ -894,7 +1159,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc private func openClassicPluginCatalog() {
-        NSWorkspace.shared.open(URL(string: "https://github.com/nextpad-plus-plus/nppPluginList")!)
+        NSWorkspace.shared.open(URL(string: "https://github.com/nextpad-plus-plus/nppPluginList/blob/main/pl.macos-arm64.json")!)
     }
 
     @objc private func openHex() {
@@ -976,6 +1241,20 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         } catch { showExtensionError(error) }
     }
 
+    @objc private func showWorkspaceProjects() {
+        if projectsWindow == nil {
+            projectsWindow = WorkspaceProjectsWindow(store: projectStore) { [weak self] id in
+                self?.showWorkspaceSearch(project: id)
+            }
+            projectStore.didChange = { [weak self] in
+                guard let self else { return }
+                self.workspaceSearch?.setProjects(self.projectStore.projects)
+            }
+        }
+        projectsWindow?.showWindow(nil)
+        projectsWindow?.window?.makeKeyAndOrderFront(nil)
+    }
+
     @objc private func openWorkspaceFiles() {
         let picker = NSOpenPanel()
         picker.canChooseFiles = false
@@ -990,15 +1269,67 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
     }
 
-    @objc private func saveEditorSession() {
-        let ordered = TabComparison.documents(near: editor?.view.window)
-        let savedTabs = ordered.compactMap { document in
-            (document.windowControllers.first?.window as? DocumentWindow)?.ownEditor?.captureSessionTab()
+    @objc private func restoreRecoveryDrafts() {
+        let documents = NSDocumentController.shared
+        let live = Set(documents.documents.compactMap { ($0 as? TextDocument)?.recoveryDraftID })
+        let drafts = DraftRecovery.shared.list().filter { !live.contains($0.id) }
+        let alert = NSAlert()
+        alert.messageText = drafts.isEmpty ? "Нет черновиков для восстановления" : "Восстановить черновики"
+        if drafts.isEmpty {
+            alert.informativeText = DraftRecovery.enabled
+                ? "Копии уже открытых вкладок не показываются в списке."
+                : "Новые копии можно включить в «Настройки → История версий»."
+            alert.runModal()
+            return
         }
-        guard !savedTabs.isEmpty else { NSSound.beep(); return }
+        alert.informativeText = "Prism откроет новые несохранённые вкладки. Исходные и уже открытые файлы не изменятся."
+        alert.addButton(withTitle: "Восстановить")
+        alert.addButton(withTitle: "Отмена")
+        alert.addButton(withTitle: "Удалить копию…")
+        let picker = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
+        picker.addItem(withTitle: "Все доступные черновики (\(drafts.count))")
+        for (index, draft) in drafts.enumerated() {
+            let when = draft.updated.formatted(.dateTime.day().month().hour().minute().second())
+            picker.addItem(withTitle: "\(index + 1) · \(draft.title) · \(when)")
+        }
+        picker.setAccessibilityLabel("Черновики для восстановления")
+        alert.accessoryView = picker
+        let action = alert.runModal()
+        let selection = picker.indexOfSelectedItem
+        let chosen = selection == 0 ? drafts : drafts.indices.contains(selection - 1) ? [drafts[selection - 1]] : []
+        guard !chosen.isEmpty else { return }
+        if action == .alertFirstButtonReturn {
+            for draft in chosen {
+                let recovered = TextDocument.recover(draft)
+                documents.addDocument(recovered)
+                recovered.makeWindowControllers()
+                recovered.showWindows()
+            }
+        } else if action == .alertThirdButtonReturn {
+            let confirm = NSAlert()
+            confirm.messageText = "Удалить копии черновиков: \(chosen.count)?"
+            confirm.informativeText = "Это удалит только резервные копии Prism."
+            confirm.addButton(withTitle: "Отмена")
+            confirm.addButton(withTitle: "Удалить")
+            if confirm.runModal() == .alertSecondButtonReturn {
+                let removed = DraftRecovery.shared.remove(chosen.map(\.id))
+                if removed != chosen.count {
+                    let failure = NSAlert()
+                    failure.messageText = "Не все копии удалось удалить"
+                    failure.informativeText = "Удалено: \(removed) из \(chosen.count)."
+                    failure.runModal()
+                }
+            }
+        }
+    }
+
+    @objc private func saveEditorSession() {
+        guard let window = documentWindow else { NSSound.beep(); return }
+        let snapshot = EditorSession.capture(name: "", from: window)
+        guard !snapshot.tabs.isEmpty else { NSSound.beep(); return }
         let alert = NSAlert()
         alert.messageText = "Сохранить набор открытых файлов"
-        alert.informativeText = "Будут сохранены пути, каретка и прокрутка. Текст файлов и вкладки без имени в набор не входят."
+        alert.informativeText = "Сохранятся вкладки текущего окна, их раскладка и позиции исходников. Текст и вкладки без имени в набор не входят."
         alert.addButton(withTitle: "Сохранить")
         alert.addButton(withTitle: "Отмена")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
@@ -1007,43 +1338,28 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         alert.window.initialFirstResponder = field
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let current = editor?.captureSessionTab()?.path
-        let active = savedTabs.contains { $0.path == current } ? current : nil
-        do { try EditorSession(name: name, tabs: savedTabs, selectedPath: active).store() }
-        catch { showExtensionError(error) }
+        do {
+            try EditorSession(name: name, tabs: snapshot.tabs, selectedPath: snapshot.selectedPath,
+                              split: snapshot.split).store()
+        } catch { showExtensionError(error) }
     }
 
     @objc private func restoreEditorSession(_ item: NSMenuItem) {
-        guard let session = item.representedObject as? EditorSession else { return }
-        let documents = NSDocumentController.shared
-        var selected: NSWindow?
-        var missing = 0
-
-        func open(_ index: Int) {
-            guard session.tabs.indices.contains(index) else {
-                if let selected { selected.makeKeyAndOrderFront(nil) }
-                if missing > 0 {
-                    let alert = NSAlert()
-                    alert.messageText = "Не удалось открыть файлов: \(missing)."
-                    alert.informativeText = "Остальные файлы набора восстановлены. Текущие вкладки не закрывались."
-                    alert.runModal()
-                }
-                return
+        guard let session = item.representedObject as? EditorSession, !restoringEditorSession else { return }
+        restoringEditorSession = true
+        session.restore(using: NSDocumentController.shared) { [weak self] unavailable, alreadyOpen in
+            self?.restoringEditorSession = false
+            guard unavailable > 0 || alreadyOpen > 0 else { return }
+            let alert = NSAlert()
+            alert.messageText = "Набор восстановлен не полностью"
+            var details: [String] = []
+            if unavailable > 0 { details.append("Недоступно файлов: \(unavailable).") }
+            if alreadyOpen > 0 {
+                details.append("Уже открыто файлов: \(alreadyOpen). Вкладки и их позиции не изменены.")
             }
-            let tab = session.tabs[index]
-            func advance() { DispatchQueue.main.async { open(index + 1) } }
-            let url = URL(fileURLWithPath: tab.path)
-            guard FileManager.default.fileExists(atPath: tab.path) else { missing += 1; advance(); return }
-            documents.openDocument(withContentsOf: url, display: true) { document, _, _ in
-                if let window = document?.windowControllers.first?.window,
-                   let controller = (window as? DocumentWindow)?.ownEditor {
-                    controller.restoreSessionTab(tab)
-                    if tab.path == session.selectedPath { selected = window }
-                } else { missing += 1 }
-                advance()
-            }
+            alert.informativeText = details.joined(separator: " ")
+            alert.runModal()
         }
-        open(0)
     }
 
     @objc private func selectNextOccurrence() { editor?.selectNextOccurrence() }
@@ -1053,6 +1369,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func skipOccurrence() { editor?.selectOccurrences(all: false, matchCase: true, wholeWord: false, skip: true) }
     @objc private func undoOccurrence() { editor?.undoOccurrenceSelection() }
     @objc private func selectColumn() { editor?.selectColumn() }
+    @objc private func selectBetweenPoints() { editor?.selectBetweenPoints(column: false) }
+    @objc private func selectColumnBetweenPoints() { editor?.selectBetweenPoints(column: true) }
+    @objc private func showDocumentStatistics() { editor?.showDocumentStatistics() }
     @objc private func columnEditor() { editor?.showColumnEditor() }
     @objc private func changeSelectionCase(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, let mode = SelectionCase(rawValue: raw) else { return }
@@ -1069,7 +1388,20 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         editor?.editBookmarkedLines(operation)
     }
 
-    @objc private func toggleInvisibleCharacters() { editor?.toggleInvisibleCharacters() }
+    private func sourceDecoration(for action: Selector) -> SourceDecorations? {
+        switch action {
+        case #selector(toggleInvisibleCharacters): .invisible
+        case #selector(toggleWhitespaceMarkers): .whitespace
+        case #selector(toggleLineEndingMarkers): .endings
+        case #selector(toggleIndentGuides): .guides
+        default: nil
+        }
+    }
+
+    @objc private func toggleInvisibleCharacters() { editor?.toggleSourceDecoration(.invisible) }
+    @objc private func toggleWhitespaceMarkers() { editor?.toggleSourceDecoration(.whitespace) }
+    @objc private func toggleLineEndingMarkers() { editor?.toggleSourceDecoration(.endings) }
+    @objc private func toggleIndentGuides() { editor?.toggleSourceDecoration(.guides) }
 
     @objc private func toggleReadOnly() { editor?.toggleSourceReadOnly() }
     @objc private func insertShortDate() { editor?.insertDateTime(long: false) }
@@ -1147,6 +1479,62 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         return field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+
+    private func withSourceContext<T>(_ source: DocumentEditor, _ perform: () -> T) -> T? {
+        guard let owner = source.contextCommandOwner,
+              let host = source.window as? DocumentWindow, host.attachedSheet == nil,
+              source.isDescendant(of: owner.view) else { return nil }
+        let previous = contextSource
+        contextSource = source
+        defer { contextSource = previous }
+        return owner.inSourceContext(source, perform)
+    }
+
+    func sourceContextMenu(_ native: NSMenu?, for source: DocumentEditor) -> NSMenu? {
+        guard let shortcutBindings else { return native }
+        return withSourceContext(source) {
+            sourceMenuPreferences.appending(to: native, entries: shortcutBindings.entries, source: source) {
+                CommandPalette.availableTarget(for: $0) != nil
+            }
+        } ?? native
+    }
+
+    func runContextCommand(_ original: NSMenuItem, from source: DocumentEditor) {
+        guard let shortcutBindings,
+              sourceMenuPreferences.ordered(in: shortcutBindings.entries).contains(where: { $0.item === original }) else { return }
+        _ = withSourceContext(source) {
+            guard let action = original.action, let target = CommandPalette.availableTarget(for: original) else { return }
+            _ = source.window?.makeFirstResponder(source)
+            NSApp.sendAction(action, to: target, from: original)
+        }
+    }
+
+    @objc private func openSourcePrintSettings() {
+        if sourcePrintSettings == nil { sourcePrintSettings = SourcePrintSettings() }
+        sourcePrintSettings?.showWindow(nil)
+        sourcePrintSettings?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func openSourceMenuSettings() {
+        guard let shortcutBindings else { return }
+        if sourceMenuSettings == nil {
+            sourceMenuSettings = SourceContextMenuSettings(model: sourceMenuPreferences, entries: shortcutBindings.entries)
+        }
+        sourceMenuSettings?.showWindow(nil)
+        sourceMenuSettings?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func openShortcutSettings() {
+        guard let shortcutBindings else { return }
+        if shortcutSettings == nil {
+            shortcutSettings = ShortcutSettings(bindings: shortcutBindings) { [weak self] in
+                if let menu = NSApp.mainMenu { self?.shortcutHelp?.refresh(menu: menu) }
+                self?.sourceMenuSettings?.refreshShortcuts()
+            }
+        }
+        shortcutSettings?.showWindow(nil)
+        shortcutSettings?.window?.makeKeyAndOrderFront(nil)
+    }
 
     @objc func showShortcuts() {
         guard let menu = NSApp.mainMenu else { return }
@@ -1232,6 +1620,21 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         window.makeKeyAndOrderFront(nil)
     }
 
+    @objc private func sortCurrentTabs(_ item: NSMenuItem) {
+        guard let host = documentWindow, host.attachedSheet == nil,
+              let order = TabSort(rawValue: abs(item.tag)) else { return }
+        if let split = host.splitWorkspace, split.rightHasFocus {
+            split.sortRight(by: order, ascending: item.tag > 0)
+        } else {
+            host.prismTabs?.sort(by: order, ascending: item.tag > 0)
+        }
+    }
+
+    @objc private func moveTabToOtherGroup() {
+        guard let host = documentWindow else { return }
+        host.splitWorkspace?.moveTab(host.focusedDocumentWindow)
+    }
+
     @objc private func togglePrismTabs() {
         guard let window = documentWindow, !window.isPostIt, window.attachedSheet == nil, window.splitWorkspace == nil,
               !window.styleMask.contains(.fullScreen), window.level == .normal else { return }
@@ -1248,24 +1651,33 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     private func closableTabs(in position: Int) -> [NSWindow] {
-        guard let window = documentWindow, window.attachedSheet == nil,
-              let current = window.workspaceTabs.firstIndex(where: { $0 === window }) else { return [] }
-        let tabs = window.workspaceTabs
+        guard let window = documentWindow, window.attachedSheet == nil else { return [] }
+        if let split = window.splitWorkspace, split.rightHasFocus {
+            guard let selected = split.selectedRight else { return [] }
+            return Self.closableSavedTabs(in: split.rightWindows, relativeTo: selected, position: position)
+        }
+        return Self.closableSavedTabs(in: window.workspaceTabs, relativeTo: window, position: position)
+    }
+
+    static func closableSavedTabs(in tabs: [NSWindow], relativeTo active: NSWindow, position: Int) -> [NSWindow] {
+        guard let current = tabs.firstIndex(where: { $0 === active }) else { return [] }
         return tabs.enumerated().compactMap { index, candidate in
             guard index != current, position != 0 || index < current, position != 1 || index > current,
-                  candidate.attachedSheet == nil, let document = candidate.windowController?.document as? TextDocument,
-                  document.fileURL != nil, !document.isDocumentEdited, !document.hasUnautosavedChanges
-            else { return nil }
+                  canCloseSavedTab(candidate) else { return nil }
             return candidate
         }
     }
 
+    private static func canCloseSavedTab(_ window: NSWindow) -> Bool {
+        guard (window as? DocumentWindow)?.protectsFromBulkClose != true, window.attachedSheet == nil,
+              let doc = window.windowController?.document as? TextDocument else { return false }
+        return doc.fileURL != nil && !doc.isDocumentEdited && !doc.hasUnautosavedChanges
+    }
+
     @objc private func closeSavedTabs(_ item: NSMenuItem) {
-        let active = documentWindow
-        for tab in closableTabs(in: item.tag) {
-            guard let doc = tab.windowController?.document as? TextDocument,
-                  doc.fileURL != nil, !doc.isDocumentEdited, !doc.hasUnautosavedChanges else { continue }
-            doc.close()
+        let active = documentWindow?.focusedDocumentWindow
+        for tab in closableTabs(in: item.tag) where Self.canCloseSavedTab(tab) {
+            (tab.windowController?.document as? TextDocument)?.close()
         }
         active?.makeKeyAndOrderFront(nil)
     }
@@ -1278,6 +1690,33 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func sideMode() { editor?.setLayout(2) }
     @objc private func bottomMode() { editor?.setLayout(3) }
     @objc private func swapPanes() { editor?.swapPanes() }
+    @objc private func showCommandPalette() {
+        guard let host = documentWindow, host.attachedSheet == nil, let menu = NSApp.mainMenu else { return }
+        for dynamicMenu in [macrosMenu, extensionsMenu, restoreSessionMenu, tabListMenu].compactMap({ $0 }) {
+            menuNeedsUpdate(dynamicMenu)
+        }
+        let entries = CommandPalette.entries(in: menu, excluding: #selector(showCommandPalette))
+        let palette = EditorActionPalette(title: "Палитра команд", prompt: "Команда или раздел меню",
+                                          button: "Выполнить", choices: entries.map(\.label), width: 610)
+        guard let sheet = palette.window else { return }
+        commandPalette = palette
+        host.beginSheet(sheet) { [weak self, weak host] _ in
+            guard let self else { return }
+            let chosen = self.commandPalette?.chosen
+            self.commandPalette = nil
+            guard let chosen else { return }
+            let item = entries[chosen].item
+            DispatchQueue.main.async { [weak self, weak host] in
+                guard let host, self?.documentWindow === host, host.attachedSheet == nil,
+                      let action = item.action, let target = CommandPalette.availableTarget(for: item) else { return }
+                NSApp.sendAction(action, to: target, from: item)
+            }
+        }
+    }
+
+    @objc private func toggleSourceWrap() { editor?.toggleSourceWrap() }
+    @objc private func toggleVerticalScrollSync() { documentWindow?.splitWorkspace?.toggleScrollSync(vertical: true) }
+    @objc private func toggleHorizontalScrollSync() { documentWindow?.splitWorkspace?.toggleScrollSync(vertical: false) }
     @objc private func toggleSourceSplit() { editor?.toggleSecondEditor() }
     @objc private func toggleWorkspaceSplit() { documentWindow?.toggleWorkspaceSplit() }
     func refreshWorkspaceFocus() { updateDocumentMenus() }
@@ -1314,11 +1753,25 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         else { editor?.startFind() }
     }
     @objc private func findAndReplace() { editor?.showFindReplace() }
+    @objc private func findInCharacterRange() { editor?.showCharacterRangeSearch() }
+    @objc private func nextSearchMark() { editor?.navigateSearchMarks(backwards: false) }
+    @objc private func previousSearchMark() { editor?.navigateSearchMarks(backwards: true) }
+    @objc private func clearAllSearchMarks() { editor?.clearSearchMarks() }
+    @objc private func copySearchMarks() { editor?.copySearchMarks() }
+    @objc private func markSelectedText(_ item: NSMenuItem) {
+        if let color = SearchMarkColor(rawValue: item.tag) { editor?.markSelectedText(color) }
+    }
+    @objc private func clearSearchMarkColor(_ item: NSMenuItem) {
+        if let color = SearchMarkColor(rawValue: item.tag) { editor?.clearSearchMarks(color) }
+    }
     @objc private func nextSearchFileResult() { workspaceSearch?.navigateResult(backwards: false) }
     @objc private func previousSearchFileResult() { workspaceSearch?.navigateResult(backwards: true) }
 
-    @objc private func findInFiles() {
+    @objc private func findInFiles() { showWorkspaceSearch() }
+
+    private func showWorkspaceSearch(project: UUID? = nil) {
         if workspaceSearch == nil { workspaceSearch = WorkspaceSearchWindow(initialQuery: editor?.search.stringValue ?? "") }
+        workspaceSearch?.setProjects(projectStore.projects, selecting: project)
         workspaceSearch?.showWindow(nil)
         workspaceSearch?.window?.makeKeyAndOrderFront(nil)
     }
@@ -1349,10 +1802,21 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func checkBrackets() { editor?.checkBrackets() }
     @objc private func markTabForComparison() { editor?.markTabForComparison() }
     @objc private func compareDocuments() { editor?.compareOpenDocuments() }
+    @objc private func chooseSourceLanguage(_ item: NSMenuItem) {
+        guard let value = item.representedObject as? String, let language = SourceLanguage(rawValue: value) else { return }
+        editor?.setSourceLanguage(language)
+    }
+
+    @objc private func toggleSourceSpelling() {
+        guard let editor else { return }
+        editor.setSourceSpellChecking(!editor.sourceSpellChecking)
+    }
+
     @objc private func highlighting() { editor?.toggleHighlighting() }
     @objc private func rulers() { editor?.toggleRulers() }
     @objc private func refresh() { editor?.refreshPreview() }
     @objc private func reloadFile() { editor?.reloadFile() }
+    @objc private func compareWithDisk() { editor?.compareWithDisk() }
     @objc private func zoomIn() { editor?.changeZoom(0.1) }
     @objc private func zoomOut() { editor?.changeZoom(-0.1) }
     @objc private func resetZoom() { editor?.changeZoom(0) }

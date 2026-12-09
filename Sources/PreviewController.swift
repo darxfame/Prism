@@ -157,17 +157,20 @@ final class PreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     func jumpToLine(_ line: Int) { evaluate("jumpToLine(line)", ["line": line]) }
 
-    func setReadingLayout(_ margins: ReadingMargins, alignment: ReadingAlignment) {
+    func setReadingLayout(_ margins: ReadingMargins, alignment: ReadingAlignment, paragraphIndent: Int) {
         guard ready else { return }
         evaluate("""
             const style = document.documentElement.style;
             style.setProperty('--reading-left', left + 'px');
             style.setProperty('--reading-right', right + 'px');
             style.setProperty('--reading-alignment', alignment);
+            style.setProperty('--reading-paragraph-indent', indent + 'px');
+            style.setProperty('--reading-paragraph-padding', Math.max(-indent, 0) + 'px');
             """, [
                 "left": margins.left / webView.pageZoom,
                 "right": margins.right / webView.pageZoom,
-                "alignment": alignment.rawValue
+                "alignment": alignment.rawValue,
+                "indent": paragraphIndent
             ])
     }
 

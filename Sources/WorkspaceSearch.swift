@@ -7,11 +7,12 @@ struct WorkspaceMatch {
 
 enum WorkspaceSearchError: LocalizedError {
     case tooManyMatches
-    case changed, badFilter
+    case changed, badFilter, diskSearchReadOnly
 
     var errorDescription: String? {
         switch self {
         case .tooManyMatches: "Найдено больше 20 000 совпадений. Уточните запрос или фильтр."
+        case .diskSearchReadOnly: "В этой области доступен только поиск, без замены."
         case .changed: "Файл изменился после поиска. Повторите поиск."
         case .badFilter: "Проверьте маски файлов. Укажите до 32 масок; после ! нужна непустая маска."
         }
@@ -24,6 +25,7 @@ struct WorkspaceSearch {
         let url: URL?
         let name: String
         let text: String
+        var diskSnapshot: Data? = nil
     }
 
     struct File {
@@ -49,7 +51,13 @@ struct WorkspaceSearch {
             return changed as String
         }
 
+        func hasCurrentDiskSnapshot() -> Bool {
+            guard let url, let originalBytes else { return false }
+            return (try? WorkspaceSearch.readRegularFile(at: url, limit: originalBytes.count)) == originalBytes
+        }
+
         func writeClosedFile(_ updated: String) throws {
+            guard matches.contains(where: { $0.replacement != nil }) else { throw WorkspaceSearchError.diskSearchReadOnly }
             guard let url, let originalBytes else { throw WorkspaceSearchError.changed }
             var file = try TextFile(data: originalBytes)
             file.text = updated
@@ -64,7 +72,7 @@ struct WorkspaceSearch {
                     guard metadata.isRegularFile == true, metadata.isSymbolicLink != true,
                           currentURL.resolvingSymlinksInPath().standardizedFileURL == url,
                           FileManager.default.isWritableFile(atPath: currentURL.path),
-                          try Data(contentsOf: currentURL) == originalBytes else {
+                          (try? WorkspaceSearch.readRegularFile(at: currentURL, limit: originalBytes.count)) == originalBytes else {
                         throw WorkspaceSearchError.changed
                     }
                     try bytes.write(to: currentURL, options: .atomic)
@@ -138,17 +146,23 @@ struct WorkspaceSearch {
         }
     }
 
+    let diskOnly: Bool
     private(set) var files: [File] = []
     private(set) var matchCount = 0
     private(set) var skipped = 0
 
     init(search: DocumentSearch, replacement: String?, tabs: [Tab], folder: URL?, extensions: Set<String>,
-         includeSubfolders: Bool = true, pathFilter: PathFilter? = nil) throws {
-        let rootPath = folder?.standardizedFileURL.path
+         includeSubfolders: Bool = true, pathFilter: PathFilter? = nil,
+         includeHidden: Bool = false, diskOnly: Bool = false, projectFiles: [URL]? = nil) throws {
+        self.diskOnly = diskOnly
+        let folder = folder?.resolvingSymlinksInPath().standardizedFileURL
+        guard (!diskOnly || folder != nil || projectFiles != nil),
+              (!diskOnly || replacement == nil) else { throw WorkspaceSearchError.diskSearchReadOnly }
+        let rootPath = folder?.path
         let prefix = rootPath.map { $0.hasSuffix("/") ? $0 : $0 + "/" }
         func relativePath(_ url: URL) -> String {
             let path = url.standardizedFileURL.path
-            guard let prefix, path.hasPrefix(prefix) else { return url.lastPathComponent }
+            guard let prefix, path.hasPrefix(prefix) else { return projectFiles != nil ? path : url.lastPathComponent }
             return String(path.dropFirst(prefix.count))
         }
         func includes(_ url: URL?, name: String) -> Bool {
@@ -164,44 +178,67 @@ struct WorkspaceSearch {
             files.append(File(tabID: tab?.id, url: url, name: name, original: text,
                               originalBytes: bytes, matches: matches, lines: LineIndex(text)))
         }
-        guard let folder else {
+        if folder == nil, projectFiles == nil {
             for tab in tabs where includes(tab.url, name: tab.name) {
-                try append(tab: tab, url: tab.url, name: tab.name, text: tab.text, bytes: nil)
+                try append(tab: tab, url: tab.url, name: tab.name, text: tab.text,
+                           bytes: replacement == nil ? nil : tab.diskSnapshot)
             }
             return
         }
 
         var openByPath: [URL: Tab] = [:]
-        for tab in tabs {
-            if let url = tab.url { openByPath[url] = tab }
+        if !diskOnly {
+            for tab in tabs {
+                if let url = tab.url { openByPath[url.resolvingSymlinksInPath().standardizedFileURL] = tab }
+            }
         }
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
-        var inaccessible = 0
-        var options: FileManager.DirectoryEnumerationOptions = [.skipsHiddenFiles, .skipsPackageDescendants]
-        if !includeSubfolders { options.insert(.skipsSubdirectoryDescendants) }
-        guard let entries = FileManager.default.enumerator(
-            at: folder, includingPropertiesForKeys: keys, options: options,
-            errorHandler: { _, _ in inaccessible += 1; return true }
-        ) else { throw CocoaError(.fileReadNoPermission, userInfo: [NSURLErrorKey: folder]) }
         var urls: [URL] = []
-        for case let url as URL in entries {
-            try Task.checkCancellation()
-            guard includes(url, name: url.lastPathComponent) else { continue }
-            guard let metadata = try? url.resourceValues(forKeys: Set(keys)) else { skipped += 1; continue }
-            if metadata.isRegularFile == true, metadata.isSymbolicLink != true { urls.append(url.standardizedFileURL) }
+        if let projectFiles {
+            for url in Set(projectFiles) where url.isFileURL && includes(url, name: url.lastPathComponent) {
+                try Task.checkCancellation()
+                let path = url.standardizedFileURL
+                let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+                guard path.resolvingSymlinksInPath().standardizedFileURL == path,
+                      let metadata = try? path.resourceValues(forKeys: keys), metadata.isRegularFile == true,
+                      metadata.isSymbolicLink != true else { skipped += 1; continue }
+                urls.append(path)
+            }
+        } else if let folder {
+            let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey]
+            var inaccessible = 0
+            var options: FileManager.DirectoryEnumerationOptions = [.skipsPackageDescendants]
+            if !includeHidden { options.insert(.skipsHiddenFiles) }
+            if !includeSubfolders { options.insert(.skipsSubdirectoryDescendants) }
+            guard let entries = FileManager.default.enumerator(
+                at: folder, includingPropertiesForKeys: keys, options: options,
+                errorHandler: { _, _ in inaccessible += 1; return true }
+            ) else { throw CocoaError(.fileReadNoPermission, userInfo: [NSURLErrorKey: folder]) }
+            for case let url as URL in entries {
+                try Task.checkCancellation()
+                guard let metadata = try? url.resourceValues(forKeys: Set(keys)) else { skipped += 1; continue }
+                if metadata.isSymbolicLink == true { entries.skipDescendants(); continue }
+                guard metadata.isRegularFile == true, includes(url, name: url.lastPathComponent) else { continue }
+                urls.append(url.standardizedFileURL)
+            }
+            skipped += inaccessible
         }
         for url in urls.sorted(by: { $0.path < $1.path }) {
             try Task.checkCancellation()
-            let name = relativePath(url)
+            let name = projectFiles != nil ? url.lastPathComponent : relativePath(url)
             if let tab = openByPath[url] {
-                try append(tab: tab, url: url, name: name, text: tab.text, bytes: nil)
-            } else if let bytes = try? Data(contentsOf: url), let file = try? TextFile(data: bytes) {
+                try append(tab: tab, url: url, name: name, text: tab.text,
+                           bytes: replacement == nil ? nil : tab.diskSnapshot)
+            } else if let bytes = try? Self.readRegularFile(at: url), let file = try? TextFile(data: bytes) {
                 try append(tab: nil, url: url, name: name, text: file.text, bytes: bytes)
             } else {
                 skipped += 1
             }
         }
-        skipped += inaccessible
+    }
+
+    private static func readRegularFile(at url: URL, limit: Int = Int.max - 1) throws -> Data {
+        guard url.resolvingSymlinksInPath().standardizedFileURL == url else { throw WorkspaceSearchError.changed }
+        return try LocalEditorFile.read(url, limit: limit)
     }
 
     static func extensions(from filter: String) -> Set<String> {

@@ -1,8 +1,10 @@
 import AppKit
 
 final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
-    private let scope = NSSegmentedControl(labels: ["Открытые вкладки", "Папка"], trackingMode: .selectOne, target: nil, action: nil)
+    private let scope = NSSegmentedControl(labels: ["Открытые вкладки", "Папка", "Проект"], trackingMode: .selectOne, target: nil, action: nil)
     private let folderButton = NSButton(title: "Выбрать папку…", target: nil, action: nil)
+    private let projectPicker = NSPopUpButton()
+    private var projects: [WorkspaceProject] = []
     private let filter = NSTextField(string: "")
     private let query = NSTextField(string: "")
     private let replacement = NSTextField(string: "")
@@ -10,6 +12,16 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
     private let caseSensitive = NSButton(checkboxWithTitle: "Учитывать регистр", target: nil, action: nil)
     private let wholeWord = NSButton(checkboxWithTitle: "Только целые слова", target: nil, action: nil)
     private let subfolders = NSButton(checkboxWithTitle: "Включать подпапки", target: nil, action: nil)
+    private let hiddenFiles = NSButton(checkboxWithTitle: "Включать скрытые файлы и папки", target: nil, action: nil)
+    private let diskVersion = NSButton(checkboxWithTitle: "Только версия на диске", target: nil, action: nil)
+    private let replacementPreview = NSButton(title: "Предпросмотр замены", target: nil, action: nil)
+    private let beforeHeading = NSTextField(labelWithString: "До замены")
+    private var afterColumn: NSView?
+    private var navigationID: UUID?
+    private var usesProject: Bool { scope.selectedSegment == 2 }
+    private var usesDiskVersion: Bool { scope.selectedSegment != 0 && diskVersion.state == .on }
+    private var allowsReplacement: Bool { !usesDiskVersion }
+    private var selectedProjectID: UUID? { projectPicker.selectedItem?.representedObject as? UUID }
     private let previousResult = NSButton(title: "Предыдущий результат", target: nil, action: nil)
     private let nextResult = NSButton(title: "Следующий результат", target: nil, action: nil)
     private var lastOpenedResult: Int?
@@ -23,7 +35,9 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
     private var scan: Task<WorkspaceSearch, Error>?
     private var plan: WorkspaceSearch?
     private var rows: [(file: Int, match: Int)] = []
-    private var previewReady = false
+    private let inclusion = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("include"))
+    private var previewID: UUID?
+    private var selectedFiles = IndexSet()
     // Keep the tab identities alive until this plan is replaced.
     private var capturedTabs: [TextDocument] = []
 
@@ -48,20 +62,32 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         folderButton.target = self
         folderButton.action = #selector(chooseFolder)
         folderButton.isEnabled = false
+        projectPicker.target = self
+        projectPicker.action = #selector(reset)
+        projectPicker.setAccessibilityLabel("Проект для поиска")
         subfolders.state = .on
         subfolders.isEnabled = false
-        for toggle in [regex, caseSensitive, wholeWord, subfolders] {
+        diskVersion.toolTip = "Искать только сохранённый текст на диске, без замены и перезагрузки вкладок."
+        hiddenFiles.toolTip = "Включить скрытые файлы. Скрытые подпапки обходятся, только если включён обход подпапок."
+        for toggle in [regex, caseSensitive, wholeWord, subfolders, hiddenFiles, diskVersion] {
             toggle.target = self
             toggle.action = #selector(reset)
         }
         let find = NSButton(title: "Найти", target: self, action: #selector(findMatches))
         find.keyEquivalent = "\r"
-        let preview = NSButton(title: "Предпросмотр замены", target: self, action: #selector(previewReplacements))
+        replacementPreview.target = self
+        replacementPreview.action = #selector(previewReplacements)
         apply.target = self
         apply.action = #selector(confirmReplacements)
         apply.isEnabled = false
         status.textColor = .secondaryLabelColor
 
+        inclusion.title = "Весь файл"
+        inclusion.headerToolTip = "Флажок включает или исключает все совпадения в файле."
+        inclusion.width = 90
+        inclusion.minWidth = 85
+        inclusion.isHidden = true
+        results.addTableColumn(inclusion)
         for (id, title, width) in [("file", "Файл и строка", 300.0), ("match", "Совпадение", 450.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id))
             column.title = title
@@ -76,7 +102,9 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         let list = NSScrollView()
         list.documentView = results
         list.hasVerticalScroller = true
-        let previews = NSStackView(views: [previewColumn("До замены", before), previewColumn("После замены", after)])
+        let afterColumn = previewColumn(NSTextField(labelWithString: "После замены"), after)
+        self.afterColumn = afterColumn
+        let previews = NSStackView(views: [previewColumn(beforeHeading, before), afterColumn])
         previews.distribution = .fillEqually
         previews.spacing = 12
         previews.heightAnchor.constraint(equalToConstant: 104).isActive = true
@@ -93,9 +121,10 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         }
         query.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let content = NSStackView(views: [
-            NSStackView(views: [scope, folderButton, filter]), NSStackView(views: [query, history]), replacement,
-            NSStackView(views: [regex, caseSensitive, wholeWord, subfolders]),
-            NSStackView(views: [find, preview, apply]), status, list,
+            NSStackView(views: [scope, folderButton, projectPicker, filter]), NSStackView(views: [query, history]), replacement,
+            NSStackView(views: [regex, caseSensitive, wholeWord]),
+            NSStackView(views: [subfolders, hiddenFiles, diskVersion]),
+            NSStackView(views: [find, replacementPreview, apply]), status, list,
             NSStackView(views: [previousResult, nextResult]), previews
         ])
         content.orientation = .vertical
@@ -108,21 +137,39 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
             content.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             content.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             content.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            content.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14)
+            content.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            projectPicker.widthAnchor.constraint(lessThanOrEqualToConstant: 205)
         ] + content.arrangedSubviews.map { $0.widthAnchor.constraint(equalTo: content.widthAnchor) })
         window?.initialFirstResponder = query
         window?.center()
+        reset()
     }
 
     required init?(coder: NSCoder) { nil }
 
-    private func previewColumn(_ title: String, _ scroll: NSScrollView) -> NSStackView {
-        let heading = NSTextField(labelWithString: title)
+    func setProjects(_ updated: [WorkspaceProject], selecting requested: UUID? = nil) {
+        guard projects != updated || requested != nil else { return }
+        let previous = selectedProjectID
+        projects = updated
+        projectPicker.removeAllItems()
+        for project in projects {
+            projectPicker.addItem(withTitle: project.name)
+            projectPicker.lastItem?.representedObject = project.id
+        }
+        let selected = requested ?? previous
+        if let item = projectPicker.itemArray.first(where: { $0.representedObject as? UUID == selected }) {
+            projectPicker.select(item)
+        }
+        if requested != nil { scope.selectedSegment = 2 }
+        if usesProject { reset() }
+    }
+
+    private func previewColumn(_ heading: NSTextField, _ scroll: NSScrollView) -> NSStackView {
         if let text = scroll.documentView as? NSTextView {
             text.isEditable = false
             text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
             text.textContainerInset = NSSize(width: 5, height: 6)
-            text.setAccessibilityLabel(title)
+            text.setAccessibilityLabel(heading.stringValue)
         }
         scroll.borderType = .bezelBorder
         let column = NSStackView(views: [heading, scroll])
@@ -141,12 +188,26 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         capturedTabs = []
         rows = []
         lastOpenedResult = nil
+        navigationID = nil
         updateNavigationButtons()
-        previewReady = false
+        previewID = nil
+        selectedFiles.removeAll()
+        inclusion.isHidden = true
         apply.isEnabled = false
+        folderButton.isHidden = usesProject
         folderButton.isEnabled = scope.selectedSegment == 1
+        projectPicker.isHidden = !usesProject
+        projectPicker.isEnabled = !projects.isEmpty
         subfolders.isEnabled = folderButton.isEnabled
-        status.stringValue = ""
+        hiddenFiles.isEnabled = folderButton.isEnabled
+        diskVersion.isEnabled = scope.selectedSegment != 0
+        replacement.isEnabled = allowsReplacement
+        replacementPreview.isEnabled = allowsReplacement
+        afterColumn?.isHidden = !allowsReplacement
+        beforeHeading.stringValue = usesDiskVersion ? "Фрагмент из файла на диске" : "До замены"
+        before.documentView?.setAccessibilityLabel(beforeHeading.stringValue)
+        status.stringValue = usesDiskVersion ? "Поиск только по диску. Несохранённые правки не учитываются."
+            : usesProject ? "Поиск и замена только в списке файлов проекта." : ""
         results.reloadData()
         updatePreview()
     }
@@ -172,11 +233,18 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
 
     private func startScan(forReplacement: Bool) {
         reset()
+        let diskOnly = usesDiskVersion
+        guard !forReplacement || allowsReplacement else { return }
         guard !query.stringValue.isEmpty else { status.stringValue = "Введите текст или выражение."; return }
         let directory = scope.selectedSegment == 1 ? folder : nil
-        guard scope.selectedSegment == 0 || directory != nil else {
+        guard scope.selectedSegment != 1 || directory != nil else {
             status.stringValue = "Сначала выберите папку."
             chooseFolder()
+            return
+        }
+        let projectFiles = usesProject ? projects.first(where: { $0.id == selectedProjectID })?.files : nil
+        if usesProject, projectFiles?.isEmpty != false {
+            status.stringValue = "Добавьте файлы через «Файл → Проекты…»."
             return
         }
         let search: DocumentSearch
@@ -188,16 +256,19 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         do { pathFilter = try WorkspaceSearch.PathFilter(filter.stringValue) }
         catch { status.stringValue = WorkspaceSearchError.badFilter.localizedDescription; return }
         SearchHistory.record(query.stringValue)
-        capturedTabs = NSDocumentController.shared.documents.compactMap { $0 as? TextDocument }
+        capturedTabs = diskOnly ? [] : openTabs
         let tabs = capturedTabs.map {
             WorkspaceSearch.Tab(id: ObjectIdentifier($0), url: $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL,
-                                name: $0.displayName ?? "Без названия", text: $0.text)
+                                name: $0.displayName ?? "Без названия", text: $0.text,
+                                diskSnapshot: forReplacement ? $0.workspaceDiskSnapshot : nil)
         }
         let value = forReplacement ? replacement.stringValue : nil
         let recurse = subfolders.state == .on
+        let includeHidden = hiddenFiles.state == .on
         let job = Task.detached(priority: .userInitiated) {
             try WorkspaceSearch(search: search, replacement: value, tabs: tabs, folder: directory,
-                                extensions: [], includeSubfolders: recurse, pathFilter: pathFilter)
+                                extensions: [], includeSubfolders: recurse, pathFilter: pathFilter,
+                                includeHidden: includeHidden, diskOnly: diskOnly, projectFiles: projectFiles)
         }
         scan = job
         status.stringValue = "Поиск…"
@@ -211,10 +282,16 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
                 self.rows = plan.files.enumerated().flatMap { index, file in
                     file.matches.indices.map { (file: index, match: $0) }
                 }
-                self.previewReady = forReplacement
-                self.apply.isEnabled = forReplacement && plan.matchCount > 0
-                let skipped = plan.skipped == 0 ? "" : " · пропущено: \(plan.skipped)"
-                self.status.stringValue = "Совпадений: \(plan.matchCount) · файлов: \(plan.files.count)" + skipped
+                if forReplacement, plan.matchCount > 0 {
+                    self.previewID = UUID()
+                    self.selectedFiles = IndexSet(integersIn: plan.files.indices)
+                    self.inclusion.isHidden = false
+                    self.updateReplacementSelection(plan)
+                } else {
+                    let skipped = plan.skipped == 0 ? "" : " · пропущено: \(plan.skipped)"
+                    let source = plan.diskOnly ? "На диске · " : ""
+                    self.status.stringValue = source + "Совпадений: \(plan.matchCount) · файлов: \(plan.files.count)" + skipped
+                }
                 self.results.reloadData()
                 self.updateNavigationButtons()
                 if plan.matchCount > 0 { self.results.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
@@ -235,6 +312,16 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
 
     func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
         guard let (file, match) = entry(at: row) else { return nil }
+        if column === inclusion {
+            let item = rows[row]
+            guard item.match == 0, previewID != nil else { return nil }
+            let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleFile(_:)))
+            check.tag = item.file
+            check.state = selectedFiles.contains(item.file) ? .on : .off
+            check.setAccessibilityLabel("Включить замены в файле \(file.name)")
+            check.toolTip = "Включить все совпадения в этом файле. \(file.url?.path ?? file.name)"
+            return check
+        }
         let label: String
         if column?.identifier.rawValue == "file" {
             let line = file.lines.line(containing: match.range.location)
@@ -244,7 +331,23 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         }
         let cell = NSTextField(labelWithString: label)
         cell.lineBreakMode = .byTruncatingTail
+        cell.toolTip = file.url?.path
         return cell
+    }
+
+    @objc private func toggleFile(_ sender: NSButton) {
+        guard previewID != nil, let plan, plan.files.indices.contains(sender.tag) else { return }
+        if sender.state == .on { selectedFiles.insert(sender.tag) }
+        else { selectedFiles.remove(sender.tag) }
+        updateReplacementSelection(plan)
+        updatePreview()
+    }
+
+    private func updateReplacementSelection(_ plan: WorkspaceSearch) {
+        let matches = selectedFiles.reduce(0) { $0 + plan.files[$1].matches.count }
+        let skipped = plan.skipped == 0 ? "" : " · пропущено: \(plan.skipped)"
+        apply.isEnabled = !selectedFiles.isEmpty
+        status.stringValue = "К замене: \(matches) из \(plan.matchCount) совпадений · файлов: \(selectedFiles.count) из \(plan.files.count)" + skipped
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) { updatePreview() }
@@ -252,7 +355,9 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
     private func updatePreview() {
         let snippets = entry(at: results.selectedRow).map { snippet($0.0, $0.1) }
         show(snippets?.before, in: before, highlight: .systemRed)
-        show(previewReady ? snippets?.after : nil, in: after, highlight: .systemGreen)
+        let row = results.selectedRow
+        let included = rows.indices.contains(row) && selectedFiles.contains(rows[row].file)
+        show(previewID != nil && included ? snippets?.after : nil, in: after, highlight: .systemGreen)
     }
 
     private typealias Excerpt = (text: String, change: NSRange)
@@ -318,21 +423,59 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
     private func openResult(at row: Int) {
         guard let (file, match) = entry(at: row) else { return }
         lastOpenedResult = row
+        let id = UUID()
+        navigationID = id
+        if plan?.diskOnly == true || (usesProject && file.tabID == nil && file.originalBytes != nil) {
+            Task { [weak self] in
+                let current = await Task.detached(priority: .userInitiated) { file.hasCurrentDiskSnapshot() }.value
+                guard let self, self.navigationID == id else { return }
+                guard current else {
+                    self.status.stringValue = WorkspaceSearchError.changed.localizedDescription
+                    return
+                }
+                self.openDiskResult(match, from: file, id: id)
+            }
+            return
+        }
         if let id = file.tabID, let tab = openTabs.first(where: { ObjectIdentifier($0) == id }) {
             reveal(match, in: tab, from: file)
         } else if let url = file.url {
-            NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { [weak self] document, _, error in
-                if let tab = document as? TextDocument { self?.reveal(match, in: tab, from: file) }
-                else if let error { self?.status.stringValue = error.localizedDescription }
+            guard !usesProject || url.resolvingSymlinksInPath().standardizedFileURL == url else {
+                status.stringValue = WorkspaceSearchError.changed.localizedDescription
+                return
+            }
+            NSDocumentController.shared.openDocument(withContentsOf: url, display: false) { [weak self] document, _, error in
+                guard let self, self.navigationID == id else { return }
+                if let tab = document as? TextDocument { self.reveal(match, in: tab, from: file) }
+                else if let error { self.status.stringValue = error.localizedDescription }
             }
         }
     }
 
-    private func reveal(_ match: WorkspaceMatch, in tab: TextDocument, from file: WorkspaceSearch.File) {
-        guard tab.text.utf8.elementsEqual(file.original.utf8) else {
-            status.stringValue = WorkspaceSearchError.changed.localizedDescription
+    private func openDiskResult(_ match: WorkspaceMatch, from file: WorkspaceSearch.File, id: UUID) {
+        guard let url = file.url else { return }
+        if let tab = openTabs.first(where: { $0.fileURL?.resolvingSymlinksInPath().standardizedFileURL == url }) {
+            reveal(match, in: tab, from: file, diskOnly: true)
             return
         }
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: false) { [weak self] document, _, error in
+            guard let self, self.navigationID == id else { return }
+            if let tab = document as? TextDocument {
+                self.reveal(match, in: tab, from: file, diskOnly: true)
+            } else if let error {
+                self.status.stringValue = error.localizedDescription
+            }
+        }
+    }
+
+    private func reveal(_ match: WorkspaceMatch, in tab: TextDocument, from file: WorkspaceSearch.File, diskOnly: Bool = false) {
+        guard tab.text.utf8.elementsEqual(file.original.utf8) else {
+            status.stringValue = diskOnly
+                ? "Текст вкладки отличается от диска. Совпадение показано ниже; вкладка не изменена."
+                : WorkspaceSearchError.changed.localizedDescription
+            return
+        }
+        if tab.windowControllers.isEmpty { tab.makeWindowControllers() }
         tab.showWindows()
         guard let target = tab.windowControllers.first?.window else { return }
         target.makeKeyAndOrderFront(nil)
@@ -342,20 +485,33 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
     private var openTabs: [TextDocument] { NSDocumentController.shared.documents.compactMap { $0 as? TextDocument } }
 
     @objc private func confirmReplacements() {
-        guard let window, let plan, previewReady, plan.matchCount > 0 else { return }
+        guard let window, window.attachedSheet == nil, let plan, !plan.diskOnly, allowsReplacement,
+              let id = previewID, !selectedFiles.isEmpty else { return }
+        let files = selectedFiles.map { plan.files[$0] }
+        let matches = files.reduce(0) { $0 + $1.matches.count }
         let alert = NSAlert()
         alert.messageText = "Применить замены?"
-        alert.informativeText = "Совпадений: \(plan.matchCount). Файлов: \(plan.files.count). Закрытые файлы будут записаны на диск."
+        alert.informativeText = "Совпадений: \(matches). Файлов: \(files.count). Открытые файлы изменятся во вкладках, закрытые будут сразу записаны на диск."
         alert.addButton(withTitle: "Отмена")
         alert.addButton(withTitle: "Применить")
         alert.beginSheetModal(for: window) { [weak self] result in
-            guard result == .alertSecondButtonReturn, let self, self.previewReady else { return }
-            self.applyReplacements(plan)
+            guard result == .alertSecondButtonReturn, let self, self.previewID == id else { return }
+            let outcome = Self.applyConfirmedReplacements(files, tabs: self.openTabs)
+            self.reset()
+            self.status.stringValue = "Правки во вкладках: \(outcome.tabs) · записано на диск: \(outcome.disk) · пропущено: \(outcome.failures.count)"
+            if !outcome.failures.isEmpty, let window = self.window {
+                let failures = outcome.failures
+                let alert = NSAlert()
+                alert.messageText = "Часть файлов пропущена"
+                alert.informativeText = failures.prefix(8).joined(separator: "\n")
+                    + (failures.count > 8 ? "\n… ещё \(failures.count - 8)" : "")
+                alert.beginSheetModal(for: window)
+            }
         }
     }
 
-    private func applyReplacements(_ plan: WorkspaceSearch) {
-        let tabs = openTabs
+    static func applyConfirmedReplacements(_ files: [WorkspaceSearch.File], tabs: [TextDocument])
+        -> (tabs: Int, disk: Int, failures: [String]) {
         let paths = tabs.compactMap { document -> (URL, TextDocument)? in
             guard let url = document.fileURL else { return nil }
             return (url.resolvingSymlinksInPath().standardizedFileURL, document)
@@ -363,42 +519,35 @@ final class WorkspaceSearchWindow: NSWindowController, NSTextFieldDelegate, NSTa
         let tabsByPath = Dictionary(paths, uniquingKeysWith: { first, _ in first })
         let tabsByID = Dictionary(uniqueKeysWithValues: tabs.map { (ObjectIdentifier($0), $0) })
         var failures: [String] = []
-        var changed = 0
-        for file in plan.files {
+        var editedTabs = 0
+        var diskWrites = 0
+        for file in files {
             let updated = file.updatedText()
             guard !updated.utf8.elementsEqual(file.original.utf8) else { continue }
             do {
                 if let id = file.tabID {
                     guard let document = tabsByID[id] else { throw WorkspaceSearchError.changed }
                     try replace(in: document, file: file, updated: updated)
+                    editedTabs += 1
                 } else if let url = file.url, let document = tabsByPath[url] {
-                    guard let originalBytes = file.originalBytes,
-                          try Data(contentsOf: url) == originalBytes else { throw WorkspaceSearchError.changed }
+                    guard file.originalBytes != nil else { throw WorkspaceSearchError.changed }
                     try replace(in: document, file: file, updated: updated)
+                    editedTabs += 1
                 } else {
                     try file.writeClosedFile(updated)
+                    diskWrites += 1
                 }
-                changed += 1
             } catch {
                 failures.append(file.name + " — " + error.localizedDescription)
             }
         }
-        reset()
-        status.stringValue = "Изменено файлов: \(changed) · пропущено: \(failures.count)"
-        if !failures.isEmpty, let window {
-            let alert = NSAlert()
-            alert.messageText = "Часть файлов пропущена"
-            alert.informativeText = failures.prefix(8).joined(separator: "\n")
-                + (failures.count > 8 ? "\n… ещё \(failures.count - 8)" : "")
-            alert.beginSheetModal(for: window)
-        }
+        return (editedTabs, diskWrites, failures)
     }
 
-    private func replace(in document: TextDocument, file: WorkspaceSearch.File, updated: String) throws {
-        document.checkForDiskChanges()
-        guard document.fileURL?.resolvingSymlinksInPath().standardizedFileURL == file.url,
-              document.text.utf8.elementsEqual(file.original.utf8),
-              let editor = (document.windowControllers.first?.window as? DocumentWindow)?.ownEditor,
+    private static func replace(in document: TextDocument, file: WorkspaceSearch.File, updated: String) throws {
+        try document.validateWorkspaceReplacement(from: file.original, to: updated, at: file.url,
+                                                  previewBytes: file.originalBytes)
+        guard let editor = (document.windowControllers.first?.window as? DocumentWindow)?.ownEditor,
               editor.applyWorkspaceReplacement(updated) else { throw WorkspaceSearchError.changed }
     }
 }

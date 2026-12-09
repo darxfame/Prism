@@ -24,10 +24,28 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         if let split = splitWorkspace, split.rightHasFocus { return split.selectedRight?.ownEditor }
         return ownEditor
     }
+    private(set) var workspaceTabPinned = false
+    private(set) var workspaceTabMark: TabMark?
+
+    func setWorkspaceTabPinned(_ value: Bool) {
+        guard workspaceTabPinned != value else { return }
+        workspaceTabPinned = value
+        prismTabs?.reorderByPin()
+        rightWorkspace?.reorderRightByPin()
+    }
+
+    func setWorkspaceTabMark(_ mark: TabMark?) {
+        guard workspaceTabMark != mark else { return }
+        workspaceTabMark = mark
+        prismTabs?.refresh()
+        rightWorkspace?.refreshRight()
+    }
+
     var workspaceTab: PrismTabStrip.Tab {
         let document = windowController?.document as? TextDocument
         let symbol = document?.fileExtension == "sql" ? "cylinder" : document?.isJSON == true ? "curlybraces" : "doc.text"
-        return PrismTabStrip.Tab(id: ObjectIdentifier(self), title: title, symbol: symbol, documentEdited: isDocumentEdited)
+        return PrismTabStrip.Tab(id: ObjectIdentifier(self), title: title, symbol: symbol,
+                               documentEdited: isDocumentEdited, pinned: workspaceTabPinned, mark: workspaceTabMark)
     }
     var workspaceTabs: [NSWindow] { prismTabs?.windows.map { $0 as NSWindow } ?? tabGroup?.windows ?? [self] }
 
@@ -91,10 +109,16 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         }
     }
 
+    func unpinPrismTab(_ id: ObjectIdentifier) {
+        guard attachedSheet == nil,
+              let target = prismTabs?.windows.first(where: { ObjectIdentifier($0) == id }) else { return }
+        target.setWorkspaceTabPinned(false)
+    }
+
     func closePrismTab(_ id: ObjectIdentifier) {
         guard attachedSheet == nil, let prismTabs,
               let target = prismTabs.windows.first(where: { ObjectIdentifier($0) == id }),
-              let delegate = NSApp.delegate as? ApplicationDelegate else { return }
+              !target.workspaceTabPinned, let delegate = NSApp.delegate as? ApplicationDelegate else { return }
         if target.isDocumentEdited { prismTabs.select(target) }
         delegate.closeDocument(in: target)
     }
@@ -172,6 +196,8 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     private static let reload = NSToolbarItem.Identifier("ReadWrite.Reload")
     private static let workspaceSplit = NSToolbarItem.Identifier("ReadWrite.WorkspaceSplit")
     private static let shortcuts = NSToolbarItem.Identifier("ReadWrite.Shortcuts")
+    private static let toolbarButtonSide: CGFloat = 24
+
     private enum ClassicCommand: String, CaseIterable {
         case new, open, save, saveAll, cut, copy, paste, undo, redo, replace, lines, diffAdd, diffCompare
 
@@ -188,7 +214,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             case .redo: return "Повторить"
             case .replace: return "Найти и заменить"
             case .lines: return "Номера строк"
-            case .diffAdd: return "Добавить вкладку к Diff"
+            case .diffAdd: return "Добавить файл к сравнению"
             case .diffCompare: return "Сравнить выбранные файлы"
             }
         }
@@ -204,10 +230,10 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             case .paste: return "clipboard"
             case .undo: return "arrow.uturn.backward"
             case .redo: return "arrow.uturn.forward"
-            case .replace: return "arrow.left.arrow.right"
+            case .replace: return "text.magnifyingglass"
             case .lines: return "list.number"
             case .diffAdd: return "plus.square.on.square"
-            case .diffCompare: return "doc.text.magnifyingglass"
+            case .diffCompare: return "arrow.left.arrow.right.square"
             }
         }
 
@@ -428,7 +454,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         case Self.search:
             let search = NSSearchToolbarItem(itemIdentifier: identifier)
             search.label = "Поиск"
-            search.toolTip = "Введите текст для поиска (⌘F)"
+            search.toolTip = "Поиск (⌘F)"
             search.preferredWidthForSearchField = 180
             if let editor { search.searchField = editor.search }
             return search
@@ -445,7 +471,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             alternatives.autoenablesItems = false
             for (index, label) in EditorController.layoutNames.enumerated() {
                 let allowed = editor.isMarkdownDocument || index == 1
-                control.setWidth(29, forSegment: index)
+                control.setWidth(28, forSegment: index)
                 control.setToolTip("\(label) (⌘\(index + 1))", forSegment: index)
                 control.setEnabled(allowed, forSegment: index)
                 let option = alternatives.addItem(withTitle: label, action: #selector(selectLayoutFromToolbar(_:)),
@@ -497,11 +523,11 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     }
 
     private func configureClassicGroup(_ item: NSToolbarItem, group: ClassicGroup) {
-        let buttonSize: CGFloat = 24
-        let spacing: CGFloat = 1
+        let buttonSize = Self.toolbarButtonSide
+        let spacing: CGFloat = 2
         let groupWidth = CGFloat(group.commands.count) * (buttonSize + spacing) - spacing
-        let dividerWidth: CGFloat = group == .diff ? 0 : 6
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: groupWidth + dividerWidth, height: buttonSize))
+        let groupPadding: CGFloat = group == .diff ? 0 : 4
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: groupWidth + groupPadding, height: buttonSize))
         let submenu = NSMenu(title: group.label)
         for (index, command) in group.commands.enumerated() {
             let button = titleBarButton(command.label, symbol: command.symbol, help: command.label,
@@ -520,17 +546,12 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
             overflow.toolTip = command.label
             submenu.addItem(overflow)
         }
-        if dividerWidth > 0 {
-            let divider = NSBox(frame: NSRect(x: groupWidth + 4, y: 4, width: 1, height: buttonSize - 8))
-            divider.boxType = .separator
-            view.addSubview(divider)
-        }
         let menu = NSMenuItem(title: group.label, action: nil, keyEquivalent: "")
         menu.submenu = submenu
         item.view = view
         item.label = group.label
         item.paletteLabel = group.label
-        view.widthAnchor.constraint(equalToConstant: groupWidth + dividerWidth).isActive = true
+        view.widthAnchor.constraint(equalToConstant: groupWidth + groupPadding).isActive = true
         view.heightAnchor.constraint(equalToConstant: buttonSize).isActive = true
         item.menuFormRepresentation = menu
     }
@@ -576,9 +597,9 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         let limit = ComparisonSelection.maximum
         let added = editor?.textDocument.map { selection.contains(ObjectIdentifier($0)) } ?? false
         let tips: [ClassicCommand: String] = [
-            .diffAdd: added ? "Вкладка уже в Diff (\(count)/\(limit))"
-                : count == limit ? "В Diff уже \(limit) файлов. Снимите отметку с одного, чтобы добавить новый."
-                : "Добавить текущую вкладку к Diff (\(count)/\(limit))",
+            .diffAdd: added ? "Файл уже выбран (\(count)/\(limit))"
+                : count == limit ? "Уберите один файл из сравнения, чтобы добавить новый"
+                : "Добавить файл к сравнению (\(count)/\(limit))",
             .diffCompare: count >= 2 ? "Сравнить выбранные файлы (\(count))"
                 : "Сравнить файлы: выберите от 2 до \(limit) вкладок"
         ]
@@ -590,7 +611,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
     }
 
     private func titleBarImage(_ symbol: String, title: String) -> NSImage {
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .regular, scale: .medium)
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular, scale: .medium)
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)?
             .withSymbolConfiguration(config) ?? NSImage()
         image.isTemplate = true
@@ -609,7 +630,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
         button.showsBorderOnlyWhileMouseInside = true
         button.toolTip = help
         button.setAccessibilityLabel(title)
-        button.frame.size = NSSize(width: 24, height: 24)
+        button.frame.size = NSSize(width: Self.toolbarButtonSide, height: Self.toolbarButtonSide)
         return button
     }
 
@@ -647,6 +668,7 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
                 prismTabs.cycle(from: self, previous: event.modifierFlags.contains(.shift))
                 return
             }
+            if event.type == .keyDown, event.keyCode == 53, focusedEditor?.cancelSelectionAnchor() == true { return }
             if event.type == .keyDown, event.keyCode == 53, TabComparison.shared.selection.isActive {
                 TabComparison.shared.clear()
                 return
@@ -758,21 +780,102 @@ final class DocumentWindow: NSWindow, NSToolbarDelegate, NSDraggingDestination {
 }
 
 final class DocumentEditor: NSTextView {
+    weak var contextCommandOwner: EditorController?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let native = super.menu(for: event)
+        guard let app = NSApp.delegate as? ApplicationDelegate else { return native }
+        return app.sourceContextMenu(native, for: self)
+    }
+
+    @objc func runSourceMenuCommand(_ item: NSMenuItem) {
+        guard let original = item.representedObject as? NSMenuItem else { return }
+        (NSApp.delegate as? ApplicationDelegate)?.runContextCommand(original, from: self)
+    }
+
     var onSourceClick: (() -> Void)?
+    var onToggleSourceSpelling: (() -> Void)?
+
+    override func toggleContinuousSpellChecking(_ sender: Any?) {
+        if let onToggleSourceSpelling { onToggleSourceSpelling() }
+        else { super.toggleContinuousSpellChecking(sender) }
+    }
+
     var sourceLineIsHidden: ((Int) -> Bool)?
+    var sourceLineIndex: (() -> LineIndex)?
+    private var rectangle: (anchor: ColumnSelection.Position, head: ColumnSelection.Position, lines: LineIndex)?
     private var columnAnchor: ColumnSelection.Position?
     private var columnLines: LineIndex?
+    private var columnSegments: [ColumnSelection.Segment] = []
+    private var nativeColumnRanges: [NSValue] = []
+
+    override func keyDown(with event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.option, .shift, .control, .command])
+        if modifiers == [.command, .option, .shift], !hasMarkedText(),
+           let key = event.charactersIgnoringModifiers?.unicodeScalars.first {
+            let motion: (row: Int, column: Int)?
+            switch Int(key.value) {
+            case NSUpArrowFunctionKey: motion = (-1, 0)
+            case NSDownArrowFunctionKey: motion = (1, 0)
+            case NSLeftArrowFunctionKey: motion = (0, -1)
+            case NSRightArrowFunctionKey: motion = (0, 1)
+            default: motion = nil
+            }
+            if let motion {
+                extendRectangle(row: motion.row, column: motion.column)
+                return
+            }
+        }
+        super.keyDown(with: event)
+    }
+
+    private func extendRectangle(row step: Int, column shift: Int) {
+        validateColumnSelection()
+        let lines = rectangle?.lines ?? sourceLineIndex?() ?? LineIndex(string)
+        let anchor = rectangle?.anchor ?? ColumnSelection.position(at: selectedRange().location, in: lines,
+                                      source: string as NSString, tabWidth: SourceTabWidth.value)
+        var head = rectangle?.head ?? anchor
+        if step != 0 {
+            var row = head.row + step
+            while lines.starts.indices.contains(row), sourceLineIsHidden?(lines.starts[row]) == true { row += step }
+            guard lines.starts.indices.contains(row), abs(row - anchor.row) < ColumnSelection.maximumRows else { return }
+            head.row = row
+        } else {
+            head.column = min(max(anchor.column + 8192, head.column), max(0, head.column + shift))
+        }
+        if selectRectangle(from: anchor, to: head, lines: lines) {
+            let edge = head.row < anchor.row ? columnSegments.first : columnSegments.last
+            if let edge {
+                let position = head.column < anchor.column ? edge.range.location : NSMaxRange(edge.range)
+                scrollRangeToVisible(NSRange(location: position, length: 0))
+            }
+        }
+    }
+
+    override func insertNewline(_ sender: Any?) {
+        guard isEditable, selectedRanges.count == 1, columnSegments.isEmpty, !hasMarkedText() else {
+            super.insertNewline(sender)
+            return
+        }
+        let selection = selectedRange()
+        let lines = sourceLineIndex?() ?? LineIndex(string)
+        guard selection.location <= lines.length else { super.insertNewline(sender); return }
+        let text = SourceLine.newline(at: selection.location, in: lines, source: string as NSString,
+                                      inheritIndent: SourceAutoIndent.enabled)
+        insertText(text, replacementRange: selection)
+    }
 
     override func mouseDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.option, .shift, .control, .command])
         if modifiers == .option, event.clickCount == 1, let window, window.makeFirstResponder(self) {
-            let lines = LineIndex(string)
+            let lines = sourceLineIndex?() ?? LineIndex(string)
             columnLines = lines
             let point = convert(event.locationInWindow, from: nil)
             columnAnchor = columnPosition(at: point, lines: lines)
             updateColumnSelection(at: point)
             return
         }
+        clearColumnSelection()
         super.mouseDown(with: event)
         onSourceClick?()
     }
@@ -798,10 +901,10 @@ final class DocumentEditor: NSTextView {
         let line = SourceLine(position.row, in: lines, source: source)
         let bodyEnd = line.range.location + line.content.utf16.count
         // At the end of short lines, keep the pointer's horizontal column instead of narrowing the rectangle.
-        if offset == bodyEnd, let font, let textContainer {
-            let cell = ("0" as NSString).size(withAttributes: [.font: font]).width
-            let x = point.x - textContainerOrigin.x - textContainer.lineFragmentPadding
-            if cell > 0 { position.column = max(position.column, Int(max(0, x / cell).rounded())) }
+        if offset == bodyEnd, let font, let end = lineEndRect(at: bodyEnd) {
+            let cell = (" " as NSString).size(withAttributes: [.font: font]).width
+            let x = point.x - textContainerOrigin.x - end.minX
+            if cell > 0 { position.column += Int(min(8192, max(0, x / cell).rounded())) }
         }
         return position
     }
@@ -809,9 +912,128 @@ final class DocumentEditor: NSTextView {
     private func updateColumnSelection(at point: NSPoint) {
         guard let anchor = columnAnchor, let lines = columnLines, lines.length == (string as NSString).length else { return }
         let target = columnPosition(at: point, lines: lines)
-        let ranges = ColumnSelection.ranges(from: anchor, to: target, in: lines, source: string as NSString,
-                                            tabWidth: SourceTabWidth.value) { sourceLineIsHidden?($0) != true }
-        if !ranges.isEmpty { selectedRanges = ranges.map(NSValue.init(range:)) }
+        selectRectangle(from: anchor, to: target, lines: lines)
+    }
+
+    @discardableResult
+    func selectRectangle(from anchor: ColumnSelection.Position, to target: ColumnSelection.Position, lines: LineIndex) -> Bool {
+        let segments = ColumnSelection.segments(from: anchor, to: target, in: lines, source: string as NSString,
+                                                tabWidth: SourceTabWidth.value) { sourceLineIsHidden?($0) != true }
+        guard !segments.isEmpty else { return false }
+        installColumnSegments(segments)
+        rectangle = (anchor, target, lines)
+        return true
+    }
+
+    private func installColumnSegments(_ segments: [ColumnSelection.Segment]) {
+        columnSegments = []
+        selectedRanges = segments.map { NSValue(range: $0.range) }
+        nativeColumnRanges = selectedRanges
+        columnSegments = segments
+        needsDisplay = true
+    }
+
+    func clearColumnSelection() {
+        guard !columnSegments.isEmpty else { return }
+        columnSegments.removeAll()
+        nativeColumnRanges.removeAll()
+        rectangle = nil
+        needsDisplay = true
+    }
+
+    func validateColumnSelection() {
+        if nativeColumnRanges != selectedRanges { clearColumnSelection() }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if columnSegments.isEmpty { super.cancelOperation(sender) }
+        else { clearColumnSelection(); setSelectedRange(selectedRange()) }
+    }
+
+    override func insertText(_ insertString: Any, replacementRange: NSRange) {
+        let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string
+        if replacementRange.location == NSNotFound, let text, replaceVirtualRectangle(with: text) { return }
+        super.insertText(insertString, replacementRange: replacementRange)
+    }
+
+    override func paste(_ sender: Any?) {
+        if let text = NSPasteboard.general.string(forType: .string), replaceVirtualRectangle(with: text) { return }
+        super.paste(sender)
+    }
+
+    override func pasteAsPlainText(_ sender: Any?) {
+        if let text = NSPasteboard.general.string(forType: .string), replaceVirtualRectangle(with: text) { return }
+        super.pasteAsPlainText(sender)
+    }
+
+    private func replaceVirtualRectangle(with text: String) -> Bool {
+        validateColumnSelection()
+        let segments = columnSegments
+        guard isEditable, !text.isEmpty,
+              segments.contains(where: \.hasVirtualPart) || segments.count != nativeColumnRanges.count else { return false }
+        guard let values = ColumnSelection.pasteValues(text, count: segments.count) else { NSSound.beep(); return true }
+        clearColumnSelection()
+        let history = undoManager
+        breakUndoCoalescing()
+        history?.beginUndoGrouping()
+        defer { history?.endUndoGrouping() }
+        let changes = zip(segments, values).map { segment, value in
+            (segment.range, value.isEmpty ? "" : String(repeating: " ", count: segment.padding) + value)
+        }
+        for (range, value) in changes.reversed() where !value.isEmpty || range.length > 0 {
+            setSelectedRange(range)
+            super.insertText(value, replacementRange: range)
+            breakUndoCoalescing()
+        }
+        var delta = 0
+        let carets = changes.map { range, value in
+            let count = value.utf16.count
+            let end = range.location + delta + count
+            delta += count - range.length
+            return ColumnSelection.Segment(range: NSRange(location: end, length: 0), lineEnd: end,
+                                           padding: 0, virtualWidth: 0)
+        }
+        if carets.last?.range.location ?? 0 <= (string as NSString).length { installColumnSegments(carets) }
+        return true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard columnSegments.contains(where: \.hasVirtualPart), let font else { return }
+        let cell = (" " as NSString).size(withAttributes: [.font: font]).width
+        let origin = textContainerOrigin
+        for segment in columnSegments where segment.hasVirtualPart {
+            guard let rect = lineEndRect(at: segment.lineEnd) else { continue }
+            let marker = NSRect(x: origin.x + rect.minX + CGFloat(segment.padding) * cell,
+                                y: origin.y + rect.minY, width: max(1, CGFloat(segment.virtualWidth) * cell),
+                                height: rect.height)
+            if marker.intersects(dirtyRect) {
+                NSColor.selectedTextBackgroundColor.withAlphaComponent(segment.virtualWidth == 0 ? 0.9 : 0.55).setFill()
+                marker.fill()
+            }
+        }
+    }
+
+    private func lineEndRect(at offset: Int) -> NSRect? {
+        guard let manager = layoutManager, let container = textContainer, let font else { return nil }
+        let length = (string as NSString).length
+        guard offset <= length else { return nil }
+        if offset < length {
+            let glyph = manager.glyphIndexForCharacter(at: offset)
+            let line = manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let end = manager.location(forGlyphAt: glyph)
+            return NSRect(x: line.minX + end.x, y: line.minY, width: 0, height: line.height)
+        }
+        if manager.extraLineFragmentTextContainer === container, manager.extraLineFragmentRect.height > 0 {
+            let line = manager.extraLineFragmentRect
+            return NSRect(x: line.minX + container.lineFragmentPadding, y: line.minY, width: 0, height: line.height)
+        }
+        if length > 0 {
+            let glyph = manager.glyphIndexForCharacter(at: length - 1)
+            let line = manager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+            return NSRect(x: line.maxX - container.lineFragmentPadding, y: line.minY, width: 0, height: line.height)
+        }
+        return NSRect(x: container.lineFragmentPadding, y: 0, width: 0, height: manager.defaultLineHeight(for: font))
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {

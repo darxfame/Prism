@@ -238,9 +238,13 @@ final class SourceFolding: NSObject, NSLayoutManagerDelegate {
 
 final class FoldingLayoutManager: NSLayoutManager {
     private weak var folding: SourceFolding?
+    private weak var marks: SearchMarks?
+    var decorations: SourceDecorations = []
+    var syntaxHighlightRange: NSRange?
 
-    init(folding: SourceFolding) {
+    init(folding: SourceFolding, marks: SearchMarks? = nil) {
         self.folding = folding
+        self.marks = marks
         super.init()
         delegate = folding
     }
@@ -248,11 +252,32 @@ final class FoldingLayoutManager: NSLayoutManager {
     required init?(coder: NSCoder) { nil }
 
     override func drawGlyphs(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
-        for range in visibleGlyphs(in: glyphsToShow) { super.drawGlyphs(forGlyphRange: range, at: origin) }
+        for range in visibleGlyphs(in: glyphsToShow) {
+            super.drawGlyphs(forGlyphRange: range, at: origin)
+            decorations.draw(with: self, glyphs: range, origin: origin)
+        }
     }
 
     override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
-        for range in visibleGlyphs(in: glyphsToShow) { super.drawBackground(forGlyphRange: range, at: origin) }
+        for range in visibleGlyphs(in: glyphsToShow) {
+            drawSearchMarks(in: range, at: origin)
+            super.drawBackground(forGlyphRange: range, at: origin)
+        }
+    }
+
+    private func drawSearchMarks(in range: NSRange, at origin: NSPoint) {
+        guard let marks, !marks.isEmpty, range.length > 0,
+              let container = textContainer(forGlyphAt: range.location, effectiveRange: nil) else { return }
+        let characters = characterRange(forGlyphRange: range, actualGlyphRange: nil)
+        marks.visible(in: characters) { color, marked in
+            let glyphs = NSIntersectionRange(range, glyphRange(forCharacterRange: marked, actualCharacterRange: nil))
+            guard glyphs.length > 0 else { return }
+            color.tint.withAlphaComponent(0.30).setFill()
+            enumerateEnclosingRects(forGlyphRange: glyphs, withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+                                    in: container) { rect, _ in
+                rect.offsetBy(dx: origin.x, dy: origin.y).fill()
+            }
+        }
     }
 
     private func visibleGlyphs(in range: NSRange) -> [NSRange] {

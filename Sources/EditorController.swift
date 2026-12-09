@@ -5,11 +5,27 @@ import WebKit
 final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewDelegate, NSSearchFieldDelegate {
     private weak var document: TextDocument?
     private let source = DocumentEditor.scrollableTextView()
+    private var updatesSourceGeometry = false
+    private var wrapOverride: Bool?
+    var wrapsSourceLines: Bool { wrapOverride ?? !largeJSON }
+    var workspaceSource: NSScrollView? { source.superview != nil && (layout != 0 || showsSecondEditor) ? source : nil }
+    private var workspace: WorkspaceSplit? { (viewIfLoaded?.window as? DocumentWindow)?.splitWorkspace }
+
     private var primaryEditor: NSTextView { source.documentView as! NSTextView }
     private var secondSource: NSScrollView?
     private var secondEditor: NSTextView? { secondSource?.documentView as? NSTextView }
     private weak var lastSourceEditor: NSTextView?
+    private weak var contextCommandSource: DocumentEditor?
+
+    func inSourceContext<T>(_ source: DocumentEditor, _ body: () -> T) -> T {
+        let previous = contextCommandSource
+        contextCommandSource = source
+        defer { contextCommandSource = previous }
+        return body()
+    }
+
     private var editor: NSTextView {
+        if let contextCommandSource { return contextCommandSource }
         guard let secondEditor else { return primaryEditor }
         if view.window?.firstResponder === secondEditor { return secondEditor }
         if view.window?.firstResponder === primaryEditor { return primaryEditor }
@@ -27,10 +43,28 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     private var macro = EditorMacro()
     private var recordingMacro = false
     private var bookmarks: Set<Int> = []
+    private final class BookmarkUndo {
+        let before: Set<Int>
+        var after: Set<Int>
+        let revision: UInt64
+
+        init(before: Set<Int>, after: Set<Int>, revision: UInt64) {
+            self.before = before
+            self.after = after
+            self.revision = revision
+        }
+    }
+    private var bookmarkRevision: UInt64 = 0
+    private var bookmarksBeforeEdit: Set<Int>?
+    private weak var latestBookmarkEdit: BookmarkUndo?
+    private var replayedBookmarks: Set<Int>?
+
     private var occurrenceOrder: [NSRange] = []
+    private var selectionAnchor: (offset: Int, column: Bool)?
+    private var computingStatistics = false
     private(set) var followsFile = false
     private(set) var isSourceReadOnly = false
-    var showsInvisibleCharacters: Bool { editor.layoutManager?.showsInvisibleCharacters == true }
+    private(set) var sourceDecorations: SourceDecorations = []
     private let status = NSTextField(labelWithString: "")
     private var statusHeight: NSLayoutConstraint?
     private var compactPresentation = false
@@ -40,23 +74,26 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     var hasBookmarks: Bool { !bookmarks.isEmpty }
     let search = NSSearchField()
     private var findReplacePanel: FindReplacePanel?
+    private var characterRangePanel: CharacterRangePanel?
     private var swapButton: NSButton?
     private var editorOnRight = UserDefaults.standard.bool(forKey: "EditorOnRight")
+    private var restoredSessionLayout = false
     private var historyWindow: HistoryWindow?
     private let prismTabs = PrismTabStrip()
     private var prismTabsHeight: NSLayoutConstraint?
     private let tabComparisonBar = TabComparisonBar()
     private var comparisonBarHeight: NSLayoutConstraint?
-    private var templatePalette: MarkdownTemplatePalette?
+    private var templatePalette: EditorActionPalette?
     private var jsonTree: JSONTree?
     private weak var jsonTreeButton: NSButton?
     private var jsonTreeJob: Task<JSONDocument, Error>?
     private var sqlResult: SQLResult?
     private var runningSQL = false
-    private var jsonHighlightRange = NSRange(location: 0, length: 0)
     private var largeJSON = false
     private var bracketJob: Task<(BracketCheck, [Int: SourceFold])?, Never>?
     private let folding = SourceFolding()
+    private let searchMarks = SearchMarks()
+    var hasSearchMarks: Bool { !searchMarks.isEmpty }
     private var foldEditInvalidation: NSRange?
     var hasFoldableBlocks: Bool { !folding.regions.isEmpty || !folding.collapsed.isEmpty }
     var hasFoldedBlocks: Bool { !folding.collapsed.isEmpty }
@@ -71,6 +108,13 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     var isMarkdownDocument: Bool { document?.isMarkdown == true }
     var isJSONDocument: Bool { document?.isJSON == true }
     var isSQLDocument: Bool { document?.fileExtension == "sql" }
+    private(set) var sourceLanguage: SourceLanguage = .automatic
+    private(set) var sourceSpellChecking = false
+
+    private var sourceSyntaxExtension: String {
+        let detected = isMarkdownDocument ? "md" : document?.fileExtension ?? ""
+        return sourceLanguage.extensionForSource(detected)
+    }
     private var syntaxPreference: String {
         if isJSONDocument { return "JSONSyntaxHighlighting" }
         if isSQLDocument { return "SQLSyntaxHighlighting" }
@@ -116,8 +160,8 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
             self.updatePalette()
             self.render()
         }
-        previewPane.onReadingLayout = { [weak self] margins, alignment in
-            self?.preview.setReadingLayout(margins, alignment: alignment)
+        previewPane.onReadingLayout = { [weak self] margins, alignment, indent in
+            self?.preview.setReadingLayout(margins, alignment: alignment, paragraphIndent: indent)
             self?.scheduleAlignment()
         }
         previewPane.onResize = { [weak self] in self?.scheduleAlignment() }
@@ -160,6 +204,10 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
             (self?.view.window as? DocumentWindow)?.selectPrismTab(id, modifiers: modifiers)
         }
         prismTabs.onClose = { [weak self] id in (self?.view.window as? DocumentWindow)?.closePrismTab(id) }
+        prismTabs.onUnpin = { [weak self] id in (self?.view.window as? DocumentWindow)?.unpinPrismTab(id) }
+        prismTabs.onDrop = { [weak self] id, next, perform in
+            (self?.view.window as? DocumentWindow)?.receivePrismTab(id, before: next, perform: perform) == true
+        }
         prismTabs.onMenu = { [weak self] id in (self?.view.window as? DocumentWindow)?.prismTabMenu(id) }
         tabComparisonBar.translatesAutoresizingMaskIntoConstraints = false
         tabComparisonBar.isHidden = true
@@ -222,6 +270,10 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         layout = document?.isMarkdown == false ? 1 : (Self.layoutNames.indices.contains(savedMode) ? savedMode : 2)
         applyLayout()
         reloadDocument()
+        for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+            NotificationCenter.default.addObserver(self, selector: #selector(finishBookmarkReplay),
+                                                   name: name, object: editingUndo)
+        }
         NotificationCenter.default.addObserver(
             self, selector: #selector(sourceScrolled), name: NSView.boundsDidChangeNotification, object: source.contentView
         )
@@ -233,9 +285,14 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     }
 
     private func configureEditor() {
-        primaryEditor.textContainer?.replaceLayoutManager(FoldingLayoutManager(folding: folding))
+        primaryEditor.textContainer?.replaceLayoutManager(FoldingLayoutManager(folding: folding, marks: searchMarks))
+        NotificationCenter.default.addObserver(self, selector: #selector(searchMarksStorageChanged(_:)),
+                                               name: NSTextStorage.didProcessEditingNotification, object: primaryEditor.textStorage)
         editor.registerForDraggedTypes(editor.registeredDraggedTypes + [.fileURL])
         editor.delegate = self
+        (primaryEditor as? DocumentEditor)?.contextCommandOwner = self
+        configureSourceSpelling(primaryEditor)
+        (primaryEditor as? DocumentEditor)?.sourceLineIndex = { [weak self] in self?.lines ?? LineIndex("") }
         (primaryEditor as? DocumentEditor)?.sourceLineIsHidden = { [weak self] in self?.folding.contains($0) == true }
         if isJSONDocument {
             (editor as? DocumentEditor)?.onSourceClick = { [weak self] in self?.syncJSONTreeToCaret() }
@@ -246,7 +303,6 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         editor.isAutomaticQuoteSubstitutionEnabled = false
         editor.isAutomaticDashSubstitutionEnabled = false
         editor.isAutomaticTextReplacementEnabled = false
-        editor.isAutomaticSpellingCorrectionEnabled = false
         editor.isAutomaticLinkDetectionEnabled = false
         editor.isAutomaticTextCompletionEnabled = isSQLDocument
         editor.font = .monospacedSystemFont(ofSize: 14 * zoom, weight: .regular)
@@ -268,17 +324,17 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     @objc func reloadFile() { document?.requestDiskReload() }
 
     func printOperation(settings: [NSPrintInfo.AttributeKey: Any]) throws -> NSPrintOperation {
-        let info = document?.printInfo.copy() as? NSPrintInfo ?? NSPrintInfo.shared
+        let base = document?.printInfo ?? NSPrintInfo.shared
+        let info = NSPrintInfo(dictionary: base.dictionary() as? [NSPrintInfo.AttributeKey: Any] ?? [:])
         info.dictionary().addEntries(from: settings)
         if isMarkdownDocument, layout != 1, !showsSecondEditor, preview.isReady {
             return preview.webView.printOperation(with: info)
         }
-        let text = NSTextView(frame: NSRect(origin: .zero, size: info.imageablePageBounds.size))
-        text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        text.string = editor.string
-        text.isVerticallyResizable = true
-        text.sizeToFit()
-        return NSPrintOperation(view: text, printInfo: info)
+        let options = SourcePrintOptions.read()
+        options.apply(to: info)
+        let source = SourcePrintView(text: editor.string, title: document?.displayName ?? "Без названия",
+                                     options: options, info: info)
+        return NSPrintOperation(view: source, printInfo: info)
     }
 
     func exportHTML() {
@@ -308,9 +364,20 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         let text = document?.text ?? ""
         let selection = editor.selectedRange()
         updateJSONSize(text)
-        if preservingSelection { editingUndo.removeAllActions(); bookmarks.removeAll(); recordingMacro = false }
+        if preservingSelection {
+            editingUndo.removeAllActions()
+            bookmarks.removeAll()
+            bookmarkRevision &+= 1
+            bookmarksBeforeEdit = nil
+            latestBookmarkEdit = nil
+            replayedBookmarks = nil
+            recordingMacro = false
+        }
+        selectionAnchor = nil
         _ = folding.reset()
+        searchMarks.clear()
         foldEditInvalidation = nil
+        sourceEditors.forEach { ($0 as? DocumentEditor)?.clearColumnSelection() }
         editor.string = text
         applyTabWidth()
         refreshSourceLines(text)
@@ -345,21 +412,21 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         }
         guard let storage = primaryEditor.textStorage else { return }
         let container = NSTextContainer(size: NSSize(width: 350, height: CGFloat.greatestFiniteMagnitude))
-        container.widthTracksTextView = !largeJSON
-        let manager = FoldingLayoutManager(folding: folding)
+        container.widthTracksTextView = wrapsSourceLines
+        let manager = FoldingLayoutManager(folding: folding, marks: searchMarks)
         manager.allowsNonContiguousLayout = largeJSON
-        manager.showsInvisibleCharacters = showsInvisibleCharacters
+        manager.decorations = sourceDecorations
         manager.addTextContainer(container)
         storage.addLayoutManager(manager)
         let mirror = NSScrollView()
         mirror.hasVerticalScroller = true
-        mirror.hasHorizontalScroller = largeJSON
+        mirror.hasHorizontalScroller = !wrapsSourceLines
         mirror.autohidesScrollers = true
         mirror.drawsBackground = false
         let text = DocumentEditor(frame: NSRect(origin: .zero, size: NSSize(width: 350, height: 600)), textContainer: container)
         text.isVerticallyResizable = true
-        text.isHorizontallyResizable = largeJSON
-        text.autoresizingMask = largeJSON ? [] : [.width]
+        text.isHorizontallyResizable = !wrapsSourceLines
+        text.autoresizingMask = wrapsSourceLines ? [.width] : []
         text.textContainerInset = primaryEditor.textContainerInset
         text.font = primaryEditor.font
         text.textColor = primaryEditor.textColor
@@ -371,11 +438,13 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         text.isAutomaticQuoteSubstitutionEnabled = false
         text.isAutomaticDashSubstitutionEnabled = false
         text.isAutomaticTextReplacementEnabled = false
-        text.isAutomaticSpellingCorrectionEnabled = false
+        text.contextCommandOwner = self
+        configureSourceSpelling(text)
         text.isAutomaticLinkDetectionEnabled = false
         text.isAutomaticTextCompletionEnabled = isSQLDocument
         text.isEditable = primaryEditor.isEditable
         text.delegate = self
+        text.sourceLineIndex = { [weak self] in self?.lines ?? LineIndex("") }
         text.sourceLineIsHidden = { [weak self] in self?.folding.contains($0) == true }
         text.setSelectedRange(primaryEditor.selectedRange())
         text.setAccessibilityLabel("Вторая панель исходника")
@@ -383,6 +452,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         mirror.verticalRulerView = EditorLineNumbers(scrollView: mirror, client: text)
         mirror.hasVerticalRuler = true
         secondSource = mirror
+        applySourceWrapping()
         applyTabWidth()
         refreshSourceGutter()
         applyLayout()
@@ -399,6 +469,11 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     }
 
     private func applyLayout() {
+        updatesSourceGeometry = true
+        defer {
+            updatesSourceGeometry = false
+            workspace?.resetScrollSync()
+        }
         split.subviews.forEach { $0.removeFromSuperview() }
         if let secondSource {
             split.autosaveName = nil
@@ -508,6 +583,9 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
             if let changed = folding.prepareEdit(affectedCharRange, delta: delta) {
                 foldEditInvalidation = foldEditInvalidation.map { NSUnionRange($0, changed) } ?? changed
             }
+            if !editingUndo.isUndoing && !editingUndo.isRedoing && bookmarksBeforeEdit == nil {
+                bookmarksBeforeEdit = bookmarks
+            }
             if !bookmarks.isEmpty {
                 bookmarks = LineBookmarks.afterEdit(bookmarks, range: affectedCharRange,
                                                     replacement: replacementString, lines: lines)
@@ -516,16 +594,54 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         return true
     }
 
+    private func registerBookmarkUndo(_ record: BookmarkUndo, restoreBefore: Bool = true) {
+        editingUndo.registerUndo(withTarget: self) { controller in
+            if record.revision == controller.bookmarkRevision {
+                controller.replayedBookmarks = restoreBefore ? record.before : record.after
+            }
+            controller.registerBookmarkUndo(record, restoreBefore: !restoreBefore)
+        }
+    }
+
+    @objc private func finishBookmarkReplay() {
+        guard let restored = replayedBookmarks else { return }
+        replayedBookmarks = nil
+        bookmarks = restored.intersection(lines.starts)
+        refreshSourceGutter()
+        updateSourceStatus()
+    }
+
+    @objc private func searchMarksStorageChanged(_ notification: Notification) {
+        guard !searchMarks.isEmpty, let storage = notification.object as? NSTextStorage,
+              storage.editedMask.contains(.editedCharacters) else { return }
+        let edited = storage.editedRange
+        let delta = storage.changeInLength
+        searchMarks.prepareEdit(NSRange(location: edited.location, length: max(0, edited.length - delta)), delta: delta)
+        sourceEditors.forEach { $0.needsDisplay = true }
+    }
+
     func textDidBeginEditing(_ notification: Notification) {
         lastSourceEditor = notification.object as? NSTextView
     }
 
     func textDidChange(_ notification: Notification) {
         let text = editor.string
+        sourceEditors.forEach { ($0 as? DocumentEditor)?.clearColumnSelection() }
+        selectionAnchor = nil
         document?.replaceText(with: text)
         invalidateFoldLayout(foldEditInvalidation)
         foldEditInvalidation = nil
         refreshSourceLines(text)
+        if let before = bookmarksBeforeEdit {
+            bookmarksBeforeEdit = nil
+            latestBookmarkEdit = nil
+            if (!before.isEmpty || !bookmarks.isEmpty), editingUndo.isUndoRegistrationEnabled,
+               !editingUndo.isUndoing, !editingUndo.isRedoing {
+                let record = BookmarkUndo(before: before, after: bookmarks, revision: bookmarkRevision)
+                registerBookmarkUndo(record)
+                latestBookmarkEdit = record
+            }
+        }
         updateSourceStatus()
         updateJSONSize(text)
         indexBrackets(in: text)
@@ -540,6 +656,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
+        (notification.object as? DocumentEditor)?.validateColumnSelection()
         if let sender = notification.object as? NSTextView, view.window?.firstResponder === sender {
             lastSourceEditor = sender
             if let changed = folding.reveal(sender.selectedRange().location) {
@@ -561,7 +678,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     private func indexBrackets(in text: String) {
         bracketJob?.cancel()
         brackets = nil
-        let fileExtension = document?.fileURL == nil && isMarkdownDocument ? "md" : document?.fileExtension ?? ""
+        let fileExtension = sourceSyntaxExtension
         let lines = self.lines
         let job = Task.detached(priority: .utility) { () -> (BracketCheck, [Int: SourceFold])? in
             do {
@@ -694,6 +811,7 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
     }
 
     @objc private func sourceScrolled() {
+        if !updatesSourceGeometry { workspace?.sourceDidScroll(source) }
         scheduleAlignment()
         if largeJSON { applyHighlighting() }
     }
@@ -702,17 +820,41 @@ final class EditorController: NSViewController, NSTextViewDelegate, NSSplitViewD
         let next = isJSONDocument && (text as NSString).length > 512_000
         guard next != largeJSON else { return }
         largeJSON = next
+        for text in sourceEditors { text.layoutManager?.allowsNonContiguousLayout = next }
+        applySourceWrapping()
+    }
+
+    func toggleSourceWrap() {
+        updatesSourceGeometry = true
+        defer {
+            updatesSourceGeometry = false
+            workspace?.resetScrollSync()
+        }
+        wrapOverride = !wrapsSourceLines
+        let caret = primaryEditor.selectedRange()
+        applySourceWrapping()
+        primaryEditor.scrollRangeToVisible(caret)
+    }
+
+    private func applySourceWrapping() {
+        let wasUpdatingGeometry = updatesSourceGeometry
+        updatesSourceGeometry = true
+        defer {
+            updatesSourceGeometry = wasUpdatingGeometry
+            workspace?.resetScrollSync()
+        }
+        let wraps = wrapsSourceLines
         for pane in [source] + (secondSource.map { [$0] } ?? []) {
             guard let text = pane.documentView as? NSTextView else { continue }
-            text.layoutManager?.allowsNonContiguousLayout = next
-            pane.hasHorizontalScroller = next
-            text.isHorizontallyResizable = next
-            text.textContainer?.widthTracksTextView = !next
+            pane.hasHorizontalScroller = !wraps
+            text.isHorizontallyResizable = !wraps
+            text.autoresizingMask = wraps ? [.width] : []
+            text.textContainer?.widthTracksTextView = wraps
             text.textContainer?.containerSize = NSSize(
-                width: next ? CGFloat.greatestFiniteMagnitude : max(1, pane.contentSize.width),
+                width: wraps ? max(1, pane.contentSize.width) : CGFloat.greatestFiniteMagnitude,
                 height: CGFloat.greatestFiniteMagnitude
             )
-            if !next { text.setFrameSize(NSSize(width: pane.contentSize.width, height: text.frame.height)) }
+            if wraps { text.setFrameSize(NSSize(width: pane.contentSize.width, height: text.frame.height)) }
         }
     }
 
@@ -1048,14 +1190,15 @@ extension EditorController {
 
     @objc func showTemplates() {
         guard isMarkdownDocument, let parent = view.window, parent.attachedSheet == nil else { return }
-        let palette = MarkdownTemplatePalette()
+        let palette = EditorActionPalette(title: "Шаблоны Markdown", prompt: "Найти шаблон",
+                                          button: "Вставить", choices: MarkdownTemplate.all.map(\.title))
         guard let sheet = palette.window else { return }
         templatePalette = palette
         parent.beginSheet(sheet) { [weak self] _ in
             guard let self else { return }
             let chosen = self.templatePalette?.chosen
             self.templatePalette = nil
-            if let chosen { self.insertTemplate(chosen) }
+            if let chosen { self.insertTemplate(MarkdownTemplate.all[chosen]) }
         }
     }
 
@@ -1089,8 +1232,10 @@ extension EditorController {
 
     func persistWorkspace() {
         let defaults = UserDefaults.standard
-        if document?.isMarkdown == true { defaults.set(layout, forKey: "MarkdownLayout") }
-        defaults.set(editorOnRight, forKey: "EditorOnRight")
+        if !restoredSessionLayout {
+            if document?.isMarkdown == true { defaults.set(layout, forKey: "MarkdownLayout") }
+            defaults.set(editorOnRight, forKey: "EditorOnRight")
+        }
         defaults.set(outlineVisible, forKey: "OutlineVisible")
         defaults.set(previewPane.showsRulers, forKey: "ShowPreviewRulers")
     }
@@ -1142,6 +1287,10 @@ extension EditorController {
             self.refreshFoldLayout(changed)
         }, bookmarkMatches: { [weak self] offsets in
             self?.markSearchResultLines(offsets) ?? 0
+        }, markMatches: { [weak self] ranges, color in
+            guard let self, self.searchMarks.add(ranges, color: color) else { return false }
+            self.sourceEditors.forEach { $0.needsDisplay = true }
+            return true
         })
         guard let sheet = panel.window else { return }
         findReplacePanel = panel
@@ -1152,10 +1301,53 @@ extension EditorController {
         }
     }
 
-    func revealSearchMatch(_ range: NSRange) {
+    func showCharacterRangeSearch() {
+        guard let parent = view.window, parent.attachedSheet == nil else { return }
+        if layout == 0 && !showsSecondEditor { setLayout(2) }
+        let panel = CharacterRangePanel(editor: editor) { [weak self] range in
+            self?.revealSearchMatch(range, focus: false)
+        }
+        guard let sheet = panel.window else { return }
+        characterRangePanel = panel
+        parent.beginSheet(sheet) { [weak self] _ in
+            self?.characterRangePanel = nil
+            if let self { parent.makeFirstResponder(self.editor) }
+        }
+    }
+
+    func markSelectedText(_ color: SearchMarkColor) {
+        let selection = editor.selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
+        guard !selection.isEmpty, searchMarks.add(selection, color: color) else { NSSound.beep(); return }
+        sourceEditors.forEach { $0.needsDisplay = true }
+    }
+
+    func copySearchMarks() {
+        let source = editor.string as NSString
+        let fragments = searchMarks.copyableRanges().compactMap { range in
+            NSMaxRange(range) <= source.length ? source.substring(with: range) : nil
+        }
+        guard !fragments.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(fragments.joined(separator: "\n"), forType: .string)
+    }
+
+    func clearSearchMarks(_ color: SearchMarkColor? = nil) {
+        searchMarks.clear(color: color)
+        sourceEditors.forEach { $0.needsDisplay = true }
+    }
+
+    func navigateSearchMarks(backwards: Bool) {
+        guard let range = searchMarks.next(from: editor.selectedRange(), backwards: backwards) else {
+            NSSound.beep()
+            return
+        }
+        revealSearchMatch(range)
+    }
+
+    func revealSearchMatch(_ range: NSRange, focus: Bool = true) {
         if layout == 0 && !showsSecondEditor { setLayout(2) }
         if let changed = folding.reveal(range.location) { refreshFoldLayout(changed) }
-        view.window?.makeFirstResponder(editor)
+        if focus { view.window?.makeFirstResponder(editor) }
         editor.setSelectedRange(range)
         editor.scrollRangeToVisible(range)
         scheduleAlignment()
@@ -1270,6 +1462,19 @@ extension EditorController {
         editor.insertText(value == " " ? "x" : " ", replacementRange: marker)
     }
 
+    func compareWithDisk() {
+        guard let document, let parent = view.window, parent.attachedSheet == nil else { return }
+        do {
+            let comparison = try document.diskComparison()
+            let diff = HistoryWindow(disk: comparison.disk, editor: comparison.editor)
+            guard let sheet = diff.window else { return }
+            historyWindow = diff
+            parent.beginSheet(sheet) { [weak self] _ in self?.historyWindow = nil }
+        } catch {
+            document.presentError(error)
+        }
+    }
+
     @objc func showHistory() {
         guard let document, let parent = view.window, parent.attachedSheet == nil else { return }
         guard let file = document.fileURL else {
@@ -1355,32 +1560,48 @@ extension EditorController {
         let line = lines.line(containing: position)
         let column = position - lines.starts[line] + 1
         let encoding = document?.encodingLabel ?? "UTF-8"
-        let kind = document?.fileExtension.uppercased() ?? ""
+        let kind = sourceLanguage == .automatic
+            ? (document?.fileExtension.uppercased() ?? "") : sourceLanguage.title
         let mode = (recordingMacro ? "  |  Запись макроса" : "") + (followsFile ? "  |  Наблюдение" : "")
             + (isSourceReadOnly ? "  |  Только чтение" : "")
             + (bookmarks.contains(lines.starts[line]) ? "  |  Закладка" : "")
             + (hasManuallyHiddenLines ? "  |  Есть скрытые строки" : "")
+            + (selectionAnchor == nil ? "" : "  |  Начало выделения отмечено")
         status.stringValue = "Стр. \(line + 1), стлб. \(column)  |  Строк: \(lines.starts.count)  |  \(lines.ending)  |  \(encoding)  |  \(kind.isEmpty ? "Текст" : kind)" + mode
     }
 
     func captureSessionTab() -> EditorSession.Tab? {
         guard let file = document?.fileURL, file.isFileURL, isViewLoaded else { return nil }
-        return EditorSession.Tab(path: file.standardizedFileURL.path, caret: editor.selectedRange().location,
-                                 scrollY: Double(max(0, source.contentView.bounds.origin.y)))
+        return EditorSession.Tab(path: file.standardizedFileURL.path, caret: primaryEditor.selectedRange().location,
+                                 scrollY: Double(max(0, source.contentView.bounds.origin.y)),
+                                 scrollX: Double(max(0, source.contentView.bounds.origin.x)),
+                                 layout: layout, editorOnRight: editorOnRight,
+                                 sourceLanguage: sourceLanguage == .automatic ? nil : sourceLanguage.rawValue,
+                                 spellChecking: sourceSpellChecking ? true : nil)
     }
 
     func restoreSessionTab(_ tab: EditorSession.Tab) {
         guard isViewLoaded else { return }
-        let text = editor.string as NSString
+        if let mode = tab.layout, Self.layoutNames.indices.contains(mode), mode == 1 || isMarkdownDocument {
+            layout = mode
+            restoredSessionLayout = true
+            if let side = tab.editorOnRight { editorOnRight = side }
+            applyLayout()
+        }
+        if let language = tab.sourceLanguage.flatMap(SourceLanguage.init(rawValue:)) { setSourceLanguage(language) }
+        if let spellChecking = tab.spellChecking { setSourceSpellChecking(spellChecking) }
+        let text = primaryEditor.string as NSString
         let bounded = min(tab.caret, text.length)
         let caret = bounded < text.length ? text.rangeOfComposedCharacterSequence(at: bounded).location : bounded
-        editor.setSelectedRange(NSRange(location: caret, length: 0))
+        primaryEditor.setSelectedRange(NSRange(location: caret, length: 0))
         view.layoutSubtreeIfNeeded()
         let clip = source.contentView
         var bounds = clip.bounds
+        if let x = tab.scrollX { bounds.origin.x = CGFloat(x) }
         bounds.origin.y = CGFloat(tab.scrollY)
         clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
         source.reflectScrolledClipView(clip)
+        updateSourceStatus()
     }
 
     func normalizeLineEndings(to separator: String) {
@@ -1391,9 +1612,13 @@ extension EditorController {
         _ = applyWorkspaceReplacement(converted)
     }
 
-    func toggleInvisibleCharacters() {
-        let value = !showsInvisibleCharacters
-        sourceEditors.forEach { $0.layoutManager?.showsInvisibleCharacters = value }
+    func toggleSourceDecoration(_ group: SourceDecorations) {
+        if sourceDecorations.isSuperset(of: group) { sourceDecorations.subtract(group) }
+        else { sourceDecorations.formUnion(group) }
+        for text in sourceEditors {
+            (text.layoutManager as? FoldingLayoutManager)?.decorations = sourceDecorations
+            text.needsDisplay = true
+        }
     }
 
     func toggleSourceReadOnly() {
@@ -1497,7 +1722,10 @@ extension EditorController {
 
     private func markSearchResultLines(_ offsets: [Int]) -> Int {
         let found = Set(offsets.map { lines.starts[lines.line(containing: $0)] })
-        bookmarks.formUnion(found)
+        if !found.isSubset(of: bookmarks) {
+            bookmarkRevision &+= 1
+            bookmarks.formUnion(found)
+        }
         refreshSourceGutter()
         updateSourceStatus()
         return found.count
@@ -1505,6 +1733,7 @@ extension EditorController {
 
     func toggleLineBookmark() {
         let offset = lines.starts[lines.line(containing: editor.selectedRange().location)]
+        bookmarkRevision &+= 1
         if bookmarks.remove(offset) == nil { bookmarks.insert(offset) }
         refreshSourceGutter()
         updateSourceStatus()
@@ -1519,6 +1748,7 @@ extension EditorController {
     }
 
     func clearBookmarks() {
+        if !bookmarks.isEmpty { bookmarkRevision &+= 1 }
         bookmarks.removeAll()
         refreshSourceGutter()
         updateSourceStatus()
@@ -1526,6 +1756,7 @@ extension EditorController {
 
     func editBookmarkedLines(_ command: BookmarkLines) {
         if command == .invert {
+            bookmarkRevision &+= 1
             bookmarks = Set(lines.starts).subtracting(bookmarks)
             refreshSourceGutter()
             updateSourceStatus()
@@ -1564,6 +1795,7 @@ extension EditorController {
                                          selection: NSRange(location: editor.selectedRange().location, length: 0)),
                          preserveBookmarks: false) {
             bookmarks = offsets
+            latestBookmarkEdit?.after = bookmarks
             refreshSourceGutter()
             updateSourceStatus()
         }
@@ -1639,18 +1871,99 @@ extension EditorController {
         revealSearchMatch(NSRange(location: caret, length: 0))
     }
 
+    func isSelectionAnchorSet(column: Bool) -> Bool { selectionAnchor?.column == column }
+
+    @discardableResult
+    func cancelSelectionAnchor() -> Bool {
+        guard selectionAnchor != nil else { return false }
+        selectionAnchor = nil
+        updateSourceStatus()
+        return true
+    }
+
+    func selectBetweenPoints(column: Bool) {
+        if layout == 0 && !showsSecondEditor { setLayout(2) }
+        let caret = min(editor.selectedRange().location, lines.length)
+        guard let anchor = selectionAnchor, anchor.column == column else {
+            selectionAnchor = (caret, column)
+            view.window?.makeFirstResponder(editor)
+            updateSourceStatus()
+            return
+        }
+        if column {
+            guard applyColumnSelection(from: anchor.offset, to: caret, allowSingleLine: true) else { return }
+        } else {
+            editor.setSelectedRange(NSRange(location: min(anchor.offset, caret), length: abs(caret - anchor.offset)))
+        }
+        selectionAnchor = nil
+        updateSourceStatus()
+        view.window?.makeFirstResponder(editor)
+        editor.scrollRangeToVisible(NSRange(location: caret, length: 0))
+    }
+
+    func showDocumentStatistics() {
+        guard !computingStatistics, let document, let host = view.window, host.attachedSheet == nil else { return }
+        let snapshot = editor.string
+        let selections = editor.selectedRanges.map(\.rangeValue)
+        let (encoding, bomBytes) = document.summaryEncoding
+        let encodingLabel = document.encodingLabel
+        let url = document.fileURL
+        let title = document.displayName ?? "Без имени"
+        computingStatistics = true
+        Task { @MainActor [weak self, weak host] in
+            guard let self else { return }
+            defer { self.computingStatistics = false }
+            let (stats, createdAt, modifiedAt) = await Task.detached(priority: .userInitiated) {
+                let metrics = DocumentStatistics(text: snapshot, selections: selections, encoding: encoding, bomBytes: bomBytes)
+                let dates = try? url?.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+                return (metrics, dates?.creationDate, dates?.contentModificationDate)
+            }.value
+            guard let host, host.isVisible, self.view.window === host, host.attachedSheet == nil,
+                  (host as? DocumentWindow)?.focusedEditor === self else { return }
+            let byteLabel: (Int?) -> String = { $0.map { "\($0.formatted()) байт" } ?? "не представимо в \(encodingLabel)" }
+            var details = ["Строки: \(stats.lineCount.formatted())",
+                           "Слова: \(stats.wordCount.formatted())",
+                           "Символы без переносов: \(stats.characterCount.formatted())",
+                           "Размер текста (\(encodingLabel)): \(byteLabel(stats.byteCount))"]
+            if stats.selectedRanges > 0 {
+                details.append("Выделено: \(stats.selectedCharacters.formatted()) симв., \(byteLabel(stats.selectedBytes)); диапазонов: \(stats.selectedRanges.formatted())")
+            }
+            if let url { details.append("Файл: " + url.path) }
+            if let created = createdAt {
+                details.append("Создан: " + created.formatted(date: .abbreviated, time: .shortened))
+            }
+            if let modified = modifiedAt {
+                details.append("Изменён на диске: " + modified.formatted(date: .abbreviated, time: .shortened))
+            }
+            let summary = details.joined(separator: "\n")
+            let alert = NSAlert()
+            alert.messageText = "Сводка: " + title
+            alert.informativeText = summary
+            alert.addButton(withTitle: "Готово")
+            alert.addButton(withTitle: "Скопировать")
+            alert.beginSheetModal(for: host) { result in
+                guard result == .alertSecondButtonReturn else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(summary, forType: .string)
+            }
+        }
+    }
+
     func selectColumn() {
         let selection = editor.selectedRange()
+        _ = applyColumnSelection(from: selection.location, to: NSMaxRange(selection), allowSingleLine: false)
+    }
+
+    private func applyColumnSelection(from start: Int, to end: Int, allowSingleLine: Bool) -> Bool {
         let source = editor.string as NSString
         let width = SourceTabWidth.value
-        let from = ColumnSelection.position(at: selection.location, in: lines, source: source, tabWidth: width)
-        let to = ColumnSelection.position(at: NSMaxRange(selection), in: lines, source: source, tabWidth: width)
-        guard from.row != to.row, abs(to.row - from.row) < ColumnSelection.maximumRows else { NSSound.beep(); return }
-        let ranges = ColumnSelection.ranges(from: from, to: to, in: lines, source: source, tabWidth: width) {
-            !folding.contains($0)
+        let from = ColumnSelection.position(at: start, in: lines, source: source, tabWidth: width)
+        let to = ColumnSelection.position(at: end, in: lines, source: source, tabWidth: width)
+        guard (allowSingleLine || from.row != to.row), abs(to.row - from.row) < ColumnSelection.maximumRows else {
+            NSSound.beep()
+            return false
         }
-        guard !ranges.isEmpty else { return }
-        editor.selectedRanges = ranges.map(NSValue.init(range:))
+        return (editor as? DocumentEditor)?.selectRectangle(from: from, to: to, lines: lines) == true
     }
 
     func showColumnEditor() {
@@ -1796,7 +2109,7 @@ extension EditorController {
     }
 
     private var commentSyntax: LineComment.Syntax {
-        .forExtension(document?.fileURL == nil && isMarkdownDocument ? "md" : document?.fileExtension ?? "")
+        .forExtension(sourceSyntaxExtension)
     }
 
     func canComment(_ command: LineComment) -> Bool { editor.isEditable && command.available(for: commentSyntax) }
@@ -1838,13 +2151,18 @@ extension EditorController {
         guard range.length <= ClassicPlugin.maxInput else { throw ClassicPlugin.Failure.tooLarge }
         let input = (original as NSString).substring(with: range)
         guard input.utf8.count <= ClassicPlugin.maxInput else { throw ClassicPlugin.Failure.tooLarge }
-        return ClassicPlugin.Snapshot(source: original, range: range, input: input)
+        return ClassicPlugin.Snapshot(source: original, range: range, input: input,
+                                      isSelection: editor.selectedRange().length > 0)
     }
 
-    func applyClassicPlugin(_ result: String, to snapshot: ClassicPlugin.Snapshot) throws {
+    func validateClassicPluginSnapshot(_ snapshot: ClassicPlugin.Snapshot) throws {
         guard isSourceEditable, editor.string.utf8.elementsEqual(snapshot.source.utf8) else {
             throw ClassicPlugin.Failure.changed
         }
+    }
+
+    func applyClassicPlugin(_ result: String, to snapshot: ClassicPlugin.Snapshot) throws {
+        try validateClassicPluginSnapshot(snapshot)
         _ = applyLineEdit(LineCommand.Edit(range: snapshot.range, text: result,
                                            selection: NSRange(location: snapshot.range.location, length: result.utf16.count)))
     }
@@ -1930,6 +2248,8 @@ extension EditorController {
                 && (lines.starts[first + old] < replacedEnd || includesEmptyLastRow && lines.starts[first + old] == replacedEnd) {
                 bookmarks.insert(lines.starts[first + old])
             }
+            if changesText { latestBookmarkEdit?.after = bookmarks }
+            else { bookmarkRevision &+= 1 }
             refreshSourceGutter()
             updateSourceStatus()
         }
@@ -2034,6 +2354,37 @@ extension EditorController {
         scheduleAlignment()
     }
 
+    func setSourceLanguage(_ language: SourceLanguage) {
+        guard language != sourceLanguage else { return }
+        let previous = sourceSyntaxExtension
+        sourceLanguage = language
+        if previous != sourceSyntaxExtension { refreshSourceLanguage() }
+        else { updateSourceStatus() }
+    }
+
+    func refreshSourceLanguage() {
+        clearBracketHighlights()
+        refreshFoldLayout(folding.updateRegions([:]))
+        indexBrackets(in: primaryEditor.string)
+        applyHighlighting()
+        updateSourceStatus()
+    }
+
+    private func configureSourceSpelling(_ text: NSTextView) {
+        text.isAutomaticSpellingCorrectionEnabled = false
+        text.isGrammarCheckingEnabled = false
+        text.isContinuousSpellCheckingEnabled = sourceSpellChecking
+        (text as? DocumentEditor)?.onToggleSourceSpelling = { [weak self] in
+            guard let self else { return }
+            self.setSourceSpellChecking(!self.sourceSpellChecking)
+        }
+    }
+
+    func setSourceSpellChecking(_ enabled: Bool) {
+        sourceSpellChecking = enabled
+        sourceEditors.forEach { $0.isContinuousSpellCheckingEnabled = enabled }
+    }
+
     @objc func toggleHighlighting() {
         UserDefaults.standard.set(!syntaxHighlightingEnabled, forKey: syntaxPreference)
         applyHighlighting()
@@ -2082,6 +2433,7 @@ extension EditorController {
         guard let manager = view.layoutManager else { return }
         let text = view.string
         let whole = NSRange(location: 0, length: (text as NSString).length)
+        let foldingManager = manager as? FoldingLayoutManager
         var range = whole
         if largeJSON, let container = view.textContainer {
             let origin = view.textContainerOrigin
@@ -2090,20 +2442,23 @@ extension EditorController {
             let offset = glyphs.length > 0 ? manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil).location : 0
             let start = min(whole.length, max(0, offset - 512))
             range = NSRange(location: start, length: min(32_768, whole.length - start))
-            manager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSIntersectionRange(whole, jsonHighlightRange))
-            jsonHighlightRange = range
+            if let previous = foldingManager?.syntaxHighlightRange {
+                manager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: NSIntersectionRange(whole, previous))
+            }
         } else {
             manager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: whole)
-            jsonHighlightRange = whole
         }
-        guard syntaxHighlightingEnabled, let document else { return }
-        if !document.isMarkdown {
-            guard Self.highlightedExtensions.contains(document.fileExtension) else { return }
-            let colors = document.isJSON ? Self.jsonColors : isSQLDocument ? Self.sqlColors : Self.codeColors
+        foldingManager?.syntaxHighlightRange = range
+        guard syntaxHighlightingEnabled else { return }
+        let ext = sourceSyntaxExtension
+        if ext != "md" {
+            guard Self.highlightedExtensions.contains(ext) else { return }
+            let json = ["json", "jsonrpc", "json-rpc"].contains(ext)
+            let colors = json ? Self.jsonColors : ext == "sql" ? Self.sqlColors : Self.codeColors
             colors.enumerateMatches(in: text, range: range) { match, _, _ in
                 guard let match else { return }
                 let color: NSColor
-                if !document.isJSON, match.range(withName: "comment").location != NSNotFound { color = .secondaryLabelColor }
+                if !json, match.range(withName: "comment").location != NSNotFound { color = .secondaryLabelColor }
                 else if match.range(withName: "key").location != NSNotFound { color = .systemTeal }
                 else if match.range(withName: "string").location != NSNotFound { color = .systemGreen }
                 else if match.range(withName: "literal").location != NSNotFound { color = .systemOrange }
@@ -2113,7 +2468,7 @@ extension EditorController {
             return
         }
         for (regex, color) in Self.markdownColors {
-            regex.enumerateMatches(in: editor.string, range: range) { match, _, _ in
+            regex.enumerateMatches(in: text, range: range) { match, _, _ in
                 if let match { manager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: match.range) }
             }
         }

@@ -46,6 +46,10 @@
       overflow-wrap: anywhere;
     }
     main > :first-child { margin-top: 0; }
+    main > p {
+      text-indent: var(--reading-paragraph-indent, 0px);
+      padding-inline-start: var(--reading-paragraph-padding, 0px);
+    }
     h1, h2, h3, h4 { line-height: 1.24; margin: 1.4em 0 .45em; }
     p, ul, ol, blockquote, pre, table { margin: 0 0 .95em; }
     a { color: var(--link); text-underline-offset: .15em; }

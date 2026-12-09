@@ -6,13 +6,15 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sandbox.h>
+#include <sys/resource.h>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
 // Classic's NppPluginInterfaceMac ABI, limited to synchronous UTF-8 text commands.
-// This process can crash without taking Prism down; it is not an OS sandbox.
+// Enter a deny-by-default macOS sandbox before loading any plugin code.
 namespace {
 using SendMessage = intptr_t (*)(uintptr_t, uint32_t, uintptr_t, intptr_t);
 struct NppData {
@@ -31,11 +33,17 @@ struct FuncItem {
 constexpr size_t inputLimit = 1024 * 1024;
 constexpr size_t outputLimit = 4 * inputLimit;
 constexpr uintptr_t hostHandle = 1, editorHandle = 2;
-constexpr uint32_t currentScintilla = 2028, pluginsConfigDir = 2070;
+enum Npp : uint32_t {
+    currentScintilla = 2028, setLanguage = 2030, setStatusBar = 2048,
+    pluginsConfigDir = 2070, fullCurrentPath = 4025
+};
 enum Sci : uint32_t {
-    currentPos = 2008, selectAll = 2013, eolMode = 2030, startSel = 2143, endSel = 2145,
-    setSel = 2160, getSelText = 2161, replaceSel = 2170, getTextLength = 2183,
-    setTargetStart = 2190, setTargetEnd = 2192, replaceTarget = 2194
+    getLength = 2006, currentPos = 2008, selectAll = 2013, eolMode = 2030, getTextRangeFull = 2039,
+    beginUndoAction = 2078, endUndoAction = 2079, startSel = 2143, endSel = 2145,
+    setSel = 2160, getSelText = 2161, scrollCaret = 2169, replaceSel = 2170,
+    setText = 2181, getText = 2182, getTextLength = 2183,
+    setTargetStart = 2190, setTargetEnd = 2192, replaceTarget = 2194,
+    getSelections = 2570, getSelectionNStart = 2585, getSelectionNEnd = 2587, deleteRange = 2645
 };
 
 int openFile(const std::string &path, int flags) {
@@ -52,6 +60,34 @@ bool put(const std::string &path, std::string_view text) {
         text.remove_prefix(static_cast<size_t>(n));
     }
     return close(fd) == 0 && ok;
+}
+
+bool isolate(const std::string &scratch) {
+    std::string path;
+    for (unsigned char ch : scratch) {
+        if (ch < 32 || ch == 127) return false;
+        if (ch == '"' || ch == '\\') path += '\\';
+        path += static_cast<char>(ch);
+    }
+    const std::string systemPaths = R"(
+        (subpath "/System/Library")
+        (subpath "/usr/lib")
+        (subpath "/private/var/db/dyld")
+        (subpath "/System/Volumes/Preboot/Cryptexes/OS")
+    )";
+    const std::string profile = "(version 1)(deny default)(allow sysctl-read)"
+        "(allow file-read* (subpath \"" + path + "\")" + systemPaths + ")"
+        "(allow file-map-executable (literal \"" + path + "/plugin.dylib\")" + systemPaths + ")"
+        "(allow file-write* (subpath \"" + path + "\"))";
+    const rlimit fileLimit = { 8 * outputLimit, 8 * outputLimit };
+    if (setrlimit(RLIMIT_FSIZE, &fileLimit) != 0) return false;
+    char *error = nullptr;
+    #pragma clang diagnostic push
+    #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    const bool ok = sandbox_init(profile.c_str(), 0, &error) == 0;
+    if (error) sandbox_free_error(error);
+    #pragma clang diagnostic pop
+    return ok;
 }
 
 bool readInput(const std::string &path, std::string &text) {
@@ -88,8 +124,14 @@ int lineMode(std::string_view text) {
     return mode < 0 ? 2 : mode;
 }
 
+struct TextRangeFull {
+    intptr_t first, last;
+    char *result;
+};
+
 struct Host {
     std::string config, text;
+    bool json = false;
     size_t anchor = 0, caret = 0, targetStart = 0, targetEnd = 0;
     uint32_t unsupported = 0;
     int eol = 2;
@@ -121,6 +163,55 @@ struct Host {
             std::memcpy(out, config.data(), written);
             out[written] = '\0';
             return static_cast<intptr_t>(written);
+        }
+        if (json && handle == hostHandle) {
+            if (msg == setLanguage || msg == setStatusBar) return 1;
+            if (msg == fullCurrentPath && w && l) {
+                const auto path = config + "/document.json"; // Synthetic name, not a document path from Prism.
+                if (path.size() >= w) return 0;
+                std::memcpy(reinterpret_cast<char *>(l), path.c_str(), path.size() + 1);
+                return 1;
+            }
+        }
+        if (json && handle == editorHandle) {
+            switch (msg) {
+            case getLength: return static_cast<intptr_t>(text.size());
+            case getSelections: return 1;
+            case getSelectionNStart: case getSelectionNEnd: return static_cast<intptr_t>(caret);
+            case beginUndoAction: case endUndoAction: case scrollCaret: return 0;
+            case getText: {
+                if (!w || !l) return 0;
+                const auto size = std::min(w - 1, text.size());
+                auto dst = reinterpret_cast<char *>(l);
+                std::memcpy(dst, text.data(), size);
+                dst[size] = '\0';
+                return static_cast<intptr_t>(size);
+            }
+            case setText: {
+                if (!l) return 0;
+                const auto input = reinterpret_cast<const char *>(l);
+                replace(0, text.size(), input, strnlen(input, outputLimit + 1));
+                anchor = caret = pos(caret);
+                return 0;
+            }
+            case getTextRangeFull: {
+                if (!l) return 0;
+                const auto &range = *reinterpret_cast<const TextRangeFull *>(l);
+                if (!range.result || range.first < 0 || range.last < range.first) return 0;
+                const auto first = pos(static_cast<uintptr_t>(range.first));
+                const auto size = pos(static_cast<uintptr_t>(range.last)) - first;
+                std::memcpy(range.result, text.data() + first, size);
+                range.result[size] = '\0';
+                return static_cast<intptr_t>(size);
+            }
+            case deleteRange: {
+                const auto start = pos(w);
+                const auto size = l > 0 ? std::min(static_cast<size_t>(l), text.size() - start) : 0;
+                text.erase(start, size);
+                anchor = caret = pos(caret);
+                return 0;
+            }
+            }
         }
         if (handle == editorHandle) {
             switch (msg) {
@@ -185,6 +276,9 @@ struct CompatibleCommand {
 };
 
 constexpr CompatibleCommand urlCommands[] = {{1, "Encode URL"}, {2, "Decode URL"}};
+constexpr CompatibleCommand jsonCommands[] = {
+    {1, "Pretty-print current JSON file"}, {2, "Compress current JSON file"}
+};
 constexpr CompatibleCommand reverseCommands[] = {{0, "Selection"}, {1, "Document"}};
 }
 
@@ -202,8 +296,9 @@ int main(int argc, char **argv) {
         put(scratch + "/error", error);
         return 1;
     };
-    if (library.empty() || library.front() != '/' || !std::string_view(library).ends_with(".dylib")
-        || lstat(library.c_str(), &file) != 0 || !S_ISREG(file.st_mode)) return fail("invalid_library");
+    if (library != scratch + "/plugin.dylib" || lstat(library.c_str(), &file) != 0
+        || !S_ISREG(file.st_mode) || file.st_uid != getuid()) return fail("invalid_library");
+    if (!isolate(scratch)) return fail("sandbox_failed");
 
     Host host;
     host.config = scratch;
@@ -228,6 +323,15 @@ int main(int argc, char **argv) {
         commands = urlCommands;
         commandCount = std::size(urlCommands);
         if (!put(scratch + "/URLPlugin.json", R"({"encode":{"replaceInSameFile":true},"decode":{"replaceInSameFile":true}})"))
+            return fail("config_failed");
+    } else if (pluginName == "JsonTools") {
+        commands = jsonCommands;
+        commandCount = std::size(jsonCommands);
+        host.json = true;
+        const auto config = scratch + "/JsonTools";
+        if (mkdir(config.c_str(), 0700) != 0 ||
+            !put(config + "/JsonTools.ini",
+                 "sort_keys=false\noffer_to_show_lint=false\nminimal_whitespace_compression=true\n"))
             return fail("config_failed");
     } else if (pluginName == "Reverse Lines") {
         commands = reverseCommands;

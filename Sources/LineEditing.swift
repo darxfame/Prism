@@ -16,6 +16,25 @@ struct SourceLine {
         ending = source.substring(with: NSRange(location: bodyEnd, length: end - bodyEnd))
     }
 
+    static func newline(at offset: Int, in lines: LineIndex, source: NSString, inheritIndent: Bool) -> String {
+        let row = lines.line(containing: offset)
+        let start = lines.starts[row]
+        // The next line start includes this line's terminator. On the final line, use the preceding terminator.
+        let boundary = row + 1 < lines.starts.count ? lines.starts[row + 1] : start
+        let last = boundary > 0 ? source.character(at: boundary - 1) : 0
+        let separator = last == 10 && boundary >= 2 && source.character(at: boundary - 2) == 13 ? "\r\n"
+            : last == 13 ? "\r" : "\n"
+        guard inheritIndent else { return separator }
+        var end = start
+        while end < min(offset, source.length) {
+            let code = source.character(at: end)
+            guard code == 32 || code == 9 else { break }
+            end += 1
+        }
+        let indent = source.substring(with: NSRange(location: start, length: end - start))
+        return separator + indent
+    }
+
     var text: String { content + ending }
     var isBlank: Bool { content.trimmingCharacters(in: .whitespaces).isEmpty }
 }

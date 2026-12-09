@@ -10,6 +10,21 @@ final class ShortcutHelp: NSWindowController {
         window?.minSize = NSSize(width: 350, height: 290)
         window?.isReleasedWhenClosed = false
 
+        let scroll = NSTextView.scrollableTextView()
+        scroll.drawsBackground = false
+        if let text = scroll.documentView as? NSTextView {
+            text.isEditable = false
+            text.isSelectable = true
+            text.drawsBackground = false
+            text.textContainerInset = NSSize(width: 23, height: 18)
+            text.setAccessibilityLabel("Список горячих клавиш")
+        }
+        window?.contentView = scroll
+        window?.center()
+        refresh(menu: menu)
+    }
+
+    func refresh(menu: NSMenu) {
         let lines = NSMutableAttributedString()
         let title: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
                                                   .foregroundColor: NSColor.labelColor]
@@ -26,40 +41,45 @@ final class ShortcutHelp: NSWindowController {
         var commandKeys = keyText
         commandKeys[.paragraphStyle] = rule
         for group in menu.items.compactMap(\.submenu) {
-            let shortcuts = group.items.filter { !$0.keyEquivalent.isEmpty }
+            let shortcuts = ShortcutBindings.leaves(group).filter { !$0.item.keyEquivalent.isEmpty && !$0.item.isHidden }
             guard !shortcuts.isEmpty else { continue }
             if lines.length > 0 { lines.append(NSAttributedString(string: "\n")) }
             lines.append(NSAttributedString(string: group.title + "\n", attributes: title))
             for shortcut in shortcuts {
-                lines.append(NSAttributedString(string: Self.keys(for: shortcut) + "\t", attributes: commandKeys))
-                lines.append(NSAttributedString(string: shortcut.title + "\n", attributes: commandText))
+                lines.append(NSAttributedString(string: Self.keys(for: shortcut.item) + "\t", attributes: commandKeys))
+                lines.append(NSAttributedString(string: shortcut.path + "\n", attributes: commandText))
             }
         }
 
-        let scroll = NSTextView.scrollableTextView()
-        scroll.drawsBackground = false
-        if let text = scroll.documentView as? NSTextView {
-            text.isEditable = false
-            text.isSelectable = true
-            text.drawsBackground = false
-            text.textContainerInset = NSSize(width: 23, height: 18)
-            text.setAccessibilityLabel("Список горячих клавиш")
-            text.textStorage?.setAttributedString(lines)
-        }
-        window?.contentView = scroll
-        window?.center()
+        lines.append(NSAttributedString(string: "\nИсходник\n", attributes: title))
+        lines.append(NSAttributedString(string: "⌥⇧⌘ + стрелки\t", attributes: commandKeys))
+        lines.append(NSAttributedString(string: "Расширить прямоугольное выделение\n", attributes: commandText))
+
+        let scroll = window?.contentView as? NSScrollView
+        (scroll?.documentView as? NSTextView)?.textStorage?.setAttributedString(lines)
     }
 
     required init?(coder: NSCoder) { nil }
 
     static func keys(for item: NSMenuItem) -> String {
+        guard let scalar = item.keyEquivalent.unicodeScalars.first else { return "" }
         let modifiers = item.keyEquivalentModifierMask
-        let key = item.keyEquivalent
-        let uppercaseLetter = key != key.lowercased() && key == key.uppercased()
-        return (modifiers.contains(.control) ? "⌃" : "")
-            + (modifiers.contains(.option) ? "⌥" : "")
-            + (modifiers.contains(.shift) || uppercaseLetter ? "⇧" : "")
-            + (modifiers.contains(.command) ? "⌘" : "")
-            + key.uppercased()
+        let glyph: String
+        switch Int(scalar.value) {
+        case NSF1FunctionKey...NSF35FunctionKey: glyph = "F\(Int(scalar.value) - NSF1FunctionKey + 1)"
+        case NSLeftArrowFunctionKey: glyph = "←"
+        case NSRightArrowFunctionKey: glyph = "→"
+        case NSUpArrowFunctionKey: glyph = "↑"
+        case NSDownArrowFunctionKey: glyph = "↓"
+        case 0x7F: glyph = "⌫"
+        case 0x0D: glyph = "↩"
+        case 0x09: glyph = "⇥"
+        case 0x20: glyph = "Пробел"
+        case 0xF700...0xF8FF: return ""
+        default: glyph = item.keyEquivalent.uppercased()
+        }
+        let shift = modifiers.contains(.shift) || item.keyEquivalent.lowercased() != item.keyEquivalent
+        return (modifiers.contains(.control) ? "⌃" : "") + (modifiers.contains(.option) ? "⌥" : "")
+            + (shift ? "⇧" : "") + (modifiers.contains(.command) ? "⌘" : "") + glyph
     }
 }

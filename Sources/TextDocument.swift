@@ -131,10 +131,11 @@ final class TextDocument: NSDocument {
         let modified: timespec
         let changed: timespec
 
-        init?(_ url: URL) {
+        init?(_ url: URL, followingLinks: Bool = true) {
             var info = stat()
+            let flags = followingLinks ? 0 : AT_SYMLINK_NOFOLLOW
             let result = url.withUnsafeFileSystemRepresentation { path in
-                path.map { fstatat(AT_FDCWD, $0, &info, 0) } ?? -1
+                path.map { fstatat(AT_FDCWD, $0, &info, flags) } ?? -1
             }
             guard result == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
             device = info.st_dev
@@ -156,10 +157,52 @@ final class TextDocument: NSDocument {
     private var savedBytes: Data?
     private var diskStamp: DiskStamp?
     private var reportedConflict: DiskStamp?
+    private var failedAutomaticRead: DiskStamp?
     private weak var editor: EditorController?
     private weak var windowToJoin: NSWindow?
 
+    private(set) var recoveryDraftID = UUID()
+    private var recoveryWrite: DispatchWorkItem?
+    private var recoveredTitle: String?
+
+    // Explicit recovery always becomes a new, unsaved UTF-8 document.
+    static func recover(_ draft: RecoveryDraft) -> TextDocument {
+        let document = TextDocument()
+        document.recoveryDraftID = draft.id
+        document.recoveredTitle = draft.title
+        document.fileType = draft.markdown ? "net.daringfireball.markdown" : "public.plain-text"
+        document.displayName = "Восстановлено: " + draft.title
+        document.contents.text = draft.text
+        document.updateChangeCount(.changeDone)
+        return document
+    }
+
+    func scheduleRecoveryDraft() {
+        guard DraftRecovery.enabled, recoveryWrite == nil, hasLocalEdits else { return }
+        let write = DispatchWorkItem { [weak self] in self?.flushRecoveryDraft() }
+        recoveryWrite = write
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2), execute: write)
+    }
+
+    func flushRecoveryDraft() {
+        recoveryWrite?.cancel()
+        recoveryWrite = nil
+        guard DraftRecovery.enabled, hasLocalEdits else { return }
+        let name = fileURL?.lastPathComponent ?? recoveredTitle ?? displayName ?? "Без названия"
+        let safeName = name.components(separatedBy: .controlCharacters).joined(separator: " ")
+        DraftRecovery.shared.record(RecoveryDraft(id: recoveryDraftID, updated: Date(),
+                                                  title: String(safeName.prefix(160)), markdown: isMarkdown, text: text))
+    }
+
+    override func close() {
+        flushRecoveryDraft()
+        super.close()
+    }
+
+    var workspaceDiskSnapshot: Data? { savedBytes }
     var text: String { contents.text }
+    var summaryEncoding: (encoding: String.Encoding, bomBytes: Int) { (contents.encoding, contents.prefix.count) }
+
     var encodingLabel: String {
         switch contents.encoding {
         case .utf8: return contents.prefix.isEmpty ? "UTF-8" : "UTF-8 BOM"
@@ -184,6 +227,10 @@ final class TextDocument: NSDocument {
     override var fileURL: URL? {
         didSet {
             if let editor, editor.isViewLoaded {
+                if editor.sourceLanguage.usesAutomaticExtension,
+                   oldValue?.pathExtension.lowercased() != fileURL?.pathExtension.lowercased() {
+                    editor.refreshSourceLanguage()
+                }
                 (editor.view.window as? DocumentWindow)?.refreshWorkspaceControls()
                 (editor.view.window as? DocumentWindow)?.prismTabs?.refresh()
             }
@@ -231,7 +278,7 @@ final class TextDocument: NSDocument {
         let writesOriginal = saveOperation == .saveOperation || saveOperation == .saveAsOperation
             || saveOperation == .autosaveInPlaceOperation
         if writesOriginal, fileURL?.standardizedFileURL == url.standardizedFileURL,
-           let savedBytes, (try? Data(contentsOf: url)) != savedBytes {
+           let savedBytes, (try? LocalEditorFile.read(url, limit: savedBytes.count)) != savedBytes {
             throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError, userInfo: [
                 NSURLErrorKey: url,
                 NSLocalizedDescriptionKey: "Файл изменился на диске",
@@ -243,15 +290,40 @@ final class TextDocument: NSDocument {
             savedBytes = try contents.data()
             diskStamp = DiskStamp(url)
             storeVersion(of: url)
+            if saveOperation != .autosaveInPlaceOperation || !isDraft {
+                recoveryWrite?.cancel()
+                recoveryWrite = nil
+                DraftRecovery.shared.discardAfterSave(recoveryDraftID)
+            }
         }
+    }
+
+    func validateWorkspaceReplacement(from original: String, to updated: String, at url: URL?,
+                                      previewBytes: Data?) throws {
+        guard fileURL?.standardizedFileURL == url, text.utf8.elementsEqual(original.utf8) else {
+            throw WorkspaceSearchError.changed
+        }
+        if let url {
+            // A dirty buffer can still match the preview after its backing file changed.
+            guard let savedBytes, previewBytes == nil || previewBytes == savedBytes,
+                  url.resolvingSymlinksInPath().standardizedFileURL == url,
+                  (try? LocalEditorFile.read(url, limit: savedBytes.count)) == savedBytes else {
+                throw WorkspaceSearchError.changed
+            }
+        }
+        var encoded = contents
+        encoded.text = updated
+        _ = try encoded.data()
     }
 
     private var hasLocalEdits: Bool { isDocumentEdited || hasUnautosavedChanges }
 
     func checkForDiskChanges() {
-        guard let url = fileURL, let stamp = DiskStamp(url), stamp != diskStamp else { return }
+        guard let url = fileURL, let stamp = DiskStamp(url, followingLinks: false), stamp != diskStamp else { return }
         guard hasLocalEdits else {
-            try? reloadFromDisk()
+            guard stamp != failedAutomaticRead else { return }
+            do { try reloadFromDisk() }
+            catch { failedAutomaticRead = stamp }
             return
         }
         guard stamp != reportedConflict, let window = editor?.view.window,
@@ -259,15 +331,21 @@ final class TextDocument: NSDocument {
         reportedConflict = stamp
         let alert = NSAlert()
         alert.messageText = "Файл изменился на диске"
-        alert.informativeText = "Можно оставить правки в этой вкладке, сохранить их в новый файл или перечитать версию с диска со сбросом правок."
+        alert.informativeText = "Можно сравнить обе версии без записи, оставить правки, сохранить их в новый файл или перечитать диск со сбросом правок."
         alert.addButton(withTitle: "Оставить правки")
         alert.addButton(withTitle: "Сохранить как…")
+        alert.addButton(withTitle: "Сравнить с диском…")
         alert.addButton(withTitle: "Перечитать с диска")
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, self.fileURL == url else { return }
             if response == .alertSecondButtonReturn {
                 self.saveAs(nil)
             } else if response == .alertThirdButtonReturn {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.fileURL == url else { return }
+                    self.editor?.compareWithDisk()
+                }
+            } else if response.rawValue == NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + 3 {
                 self.reloadAndPresentError(discardLocalEdits: true)
             }
         }
@@ -301,33 +379,76 @@ final class TextDocument: NSDocument {
     func reloadFromDisk(discardLocalEdits: Bool = false) throws {
         // AppKit runs this document's saves on the main thread as well.
         guard (discardLocalEdits || !hasLocalEdits), let url = fileURL else { return }
-        guard let stamp = DiskStamp(url) else {
-            throw CocoaError(.fileReadNoSuchFile, userInfo: [NSURLErrorKey: url])
-        }
-        let bytes = try Data(contentsOf: url)
-        let documentURL = url as NSURL
-        documentURL.removeAllCachedResourceValues()
-        let metadata = try documentURL.resourceValues(forKeys: [.contentModificationDateKey])
-        let modificationDate = metadata[.contentModificationDateKey] as? Date
-        guard DiskStamp(url) == stamp else {
-            throw CocoaError(.fileReadUnknown, userInfo: [
-                NSURLErrorKey: url,
-                NSLocalizedDescriptionKey: "Файл изменился во время чтения. Повторите попытку."
-            ])
-        }
+        let (bytes, stamp, modificationDate) = try readDiskSnapshot(at: url)
         if bytes == savedBytes && !hasLocalEdits {
             if stamp != diskStamp { fileModificationDate = modificationDate }
             diskStamp = stamp
+            failedAutomaticRead = nil
             return
         }
+        let decoded = try TextFile(data: bytes, readingAs: explicitEncoding)
+        guard DiskStamp(url, followingLinks: false) == stamp else { throw Self.diskReadChanged(url) }
+        if discardLocalEdits, hasLocalEdits {
+            flushRecoveryDraft()
+            recoveryDraftID = UUID()
+        }
         diskStamp = stamp
-        contents = try TextFile(data: bytes, readingAs: explicitEncoding)
+        contents = decoded
         savedBytes = bytes
+        failedAutomaticRead = nil
         fileModificationDate = modificationDate
         storeVersion(of: url)
         undoManager?.removeAllActions()
         updateChangeCount(.changeCleared)
         editor?.reloadDocument(preservingSelection: true)
+    }
+
+    private static func diskReadChanged(_ url: URL) -> NSError {
+        NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: [
+            NSURLErrorKey: url,
+            NSLocalizedDescriptionKey: "Файл изменился во время чтения. Повторите попытку."
+        ])
+    }
+
+    private func readDiskSnapshot(at url: URL, limit: Int = Int.max - 1) throws -> (Data, DiskStamp, Date) {
+        guard let before = DiskStamp(url, followingLinks: false) else {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoSuchFileError, userInfo: [
+                NSURLErrorKey: url,
+                NSLocalizedDescriptionKey: "Файл недоступен или заменён ссылкой."
+            ])
+        }
+        let bytes = try LocalEditorFile.read(url, limit: limit)
+        let modification = Date(timeIntervalSince1970: Double(before.modified.tv_sec)
+                                + Double(before.modified.tv_nsec) / 1_000_000_000)
+        guard DiskStamp(url, followingLinks: false) == before else { throw Self.diskReadChanged(url) }
+        return (bytes, before, modification)
+    }
+
+    func diskComparison() throws -> (disk: String, editor: String) {
+        guard let url = fileURL else { throw CocoaError(.fileReadNoSuchFile) }
+        let limit = 4 * 1024 * 1024
+        let live = text
+        guard live.utf8.count <= limit else { throw Self.diskComparisonTooLarge }
+        let bytes: Data
+        let stamp: DiskStamp
+        do {
+            (bytes, stamp, _) = try readDiskSnapshot(at: url, limit: limit)
+        } catch EditorExtensionError.size {
+            throw Self.diskComparisonTooLarge
+        }
+        let disk = try TextFile(data: bytes, readingAs: explicitEncoding).text
+        // The reused line-diff algorithm needs bounded input even if most bytes are newlines.
+        guard LineIndex(disk).starts.count + LineIndex(live).starts.count <= 12_000 else {
+            throw Self.diskComparisonTooLarge
+        }
+        guard DiskStamp(url, followingLinks: false) == stamp else { throw Self.diskReadChanged(url) }
+        return (disk, live)
+    }
+
+    private static var diskComparisonTooLarge: NSError {
+        NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError, userInfo: [
+            NSLocalizedDescriptionKey: "Сравнение с диском поддерживает до 4 МБ на версию и до 12 000 строк суммарно."
+        ])
     }
 
     private func storeVersion(of url: URL) {
@@ -343,6 +464,7 @@ final class TextDocument: NSDocument {
         contents.text = text
         // Autosave can split an undo group, so an undo is also a new on-disk change.
         updateChangeCount(.changeDone)
+        scheduleRecoveryDraft()
     }
 
     override func makeWindowControllers() {
@@ -366,6 +488,12 @@ final class TextDocument: NSDocument {
         window.tabbingMode = .preferred
         window.center()
         addWindowController(NSWindowController(window: window))
+    }
+
+    func prepareSessionWindow() -> DocumentWindow? {
+        if windowControllers.isEmpty { makeWindowControllers() }
+        windowToJoin = nil
+        return windowControllers.first?.window as? DocumentWindow
     }
 
     override var windowForSheet: NSWindow? {

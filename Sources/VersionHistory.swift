@@ -120,6 +120,8 @@ final class HistoryWindow: NSWindowController {
     private let versions: [DocumentVersion]
     private let current: String
     private let restore: ((String) -> Void)?
+    private let diskComparison: (disk: String, editor: String)?
+    private var isHistory: Bool { documents.isEmpty && diskComparison == nil }
     private let oldMenu = NSPopUpButton()
     private let newMenu = NSPopUpButton()
     private let oldScroll = NSTextView.scrollableTextView()
@@ -146,16 +148,23 @@ final class HistoryWindow: NSWindowController {
         self.init(versions: [], current: "", restore: nil, documents: documents)
     }
 
-    private init(versions: [DocumentVersion], current: String, restore: ((String) -> Void)?, documents: [TextDocument]) {
+    convenience init(disk: String, editor: String) {
+        self.init(versions: [], current: "", restore: nil, documents: [], diskComparison: (disk, editor))
+    }
+
+    private init(versions: [DocumentVersion], current: String, restore: ((String) -> Void)?, documents: [TextDocument],
+                 diskComparison: (disk: String, editor: String)? = nil) {
         self.versions = versions
         self.current = current
         self.restore = restore
         self.documents = documents
+        self.diskComparison = diskComparison
         super.init(window: NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 900, height: 525),
             styleMask: [.titled, .resizable], backing: .buffered, defer: false
         ))
-        window?.title = documents.isEmpty ? "История документа · 24 часа" : "Сравнение открытых файлов"
+        window?.title = diskComparison != nil ? "Сравнение с диском"
+            : isHistory ? "История документа · 24 часа" : "Сравнение открытых файлов"
         window?.minSize = NSSize(width: 560, height: 340)
         configure()
     }
@@ -166,10 +175,10 @@ final class HistoryWindow: NSWindowController {
         let dates = versions.enumerated().map { index, version in
             "\(index + 1) · " + version.date.formatted(.dateTime.day().month().hour().minute().second())
         }
-        if documents.isEmpty {
+        if isHistory {
             oldMenu.addItems(withTitles: dates.isEmpty ? ["Нет сохранённых версий"] : dates)
             newMenu.addItems(withTitles: ["Текущий текст"] + dates)
-        } else {
+        } else if diskComparison == nil {
             documents.forEach { add($0, to: oldMenu) }
             oldMenu.selectItem(at: 0)
             updateCandidates()
@@ -191,19 +200,21 @@ final class HistoryWindow: NSWindowController {
         configure(previousChange, symbol: "chevron.up", label: "Предыдущее изменение", step: -1, action: #selector(stepChange(_:)))
         configure(nextChange, symbol: "chevron.down", label: "Следующее изменение", step: 1, action: #selector(stepChange(_:)))
         let diffControls = NSStackView(views: [previousChange, nextChange, changeCount])
-        let controls = NSStackView(views: [diffControls, NSView()] + (documents.isEmpty ? [restoreButton] : []) + [close])
+        let controls = NSStackView(views: [diffControls, NSView()] + (isHistory ? [restoreButton] : []) + [close])
         controls.spacing = 8
 
         let panels = NSSplitView()
         panels.isVertical = true
         panels.dividerStyle = .thin
-        for (menu, scroll, title) in [(oldMenu, oldScroll, documents.isEmpty ? "Исходная версия" : "Базовый файл"),
-                                     (newMenu, newScroll, "Сравнить с")] {
+        let leftLabel = diskComparison != nil ? "На диске" : isHistory ? "Исходная версия" : "Базовый файл"
+        let rightLabel = diskComparison != nil ? "В редакторе" : "Сравнить с"
+        for (menu, scroll, title) in [(oldMenu, oldScroll, leftLabel), (newMenu, newScroll, rightLabel)] {
             if let text = scroll.documentView as? NSTextView {
                 text.isEditable = false
                 text.isSelectable = true
                 text.textContainerInset = NSSize(width: 12, height: 10)
-                if !documents.isEmpty {
+                text.setAccessibilityLabel(title)
+                if !isHistory {
                     scroll.verticalRulerView = EditorLineNumbers(scrollView: scroll, client: text)
                     scroll.hasVerticalRuler = true
                     scroll.rulersVisible = true
@@ -212,25 +223,25 @@ final class HistoryWindow: NSWindowController {
                                                            name: NSView.boundsDidChangeNotification, object: scroll.contentView)
                 }
             }
-            let versionControls = menu === oldMenu && documents.isEmpty ? [olderVersion, menu, newerVersion] : [menu]
+            let versionControls = menu === oldMenu && isHistory ? [olderVersion, menu, newerVersion] : [menu]
             menu.cell?.lineBreakMode = .byTruncatingMiddle
             menu.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let picker = NSStackView(views: versionControls)
             let label = NSTextField(labelWithString: title)
             label.font = .systemFont(ofSize: 12, weight: .semibold)
-            let pane = NSStackView(views: [label, picker, scroll])
+            let pane = NSStackView(views: diskComparison == nil ? [label, picker, scroll] : [label, scroll])
             pane.orientation = .vertical
             pane.alignment = .leading
             pane.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
             scroll.widthAnchor.constraint(equalTo: pane.widthAnchor).isActive = true
-            picker.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor).isActive = true
+            if diskComparison == nil { picker.widthAnchor.constraint(lessThanOrEqualTo: pane.widthAnchor).isActive = true }
             scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
             panels.addArrangedSubview(pane)
         }
 
         guard let content = window?.contentView else { return }
         let stack = NSStackView(views: [panels, controls])
-        if documents.isEmpty && versions.isEmpty {
+        if isHistory && versions.isEmpty {
             let message = NSTextField(wrappingLabelWithString: "Снимки хранятся на этом Mac 24 часа. Сохраните изменения, чтобы начать сравнение.")
             stack.insertArrangedSubview(message, at: 0)
             message.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -326,7 +337,7 @@ final class HistoryWindow: NSWindowController {
         olderVersion.isEnabled = versions.indices.contains(oldMenu.indexOfSelectedItem + 1)
         previousChange.isEnabled = !changes.isEmpty && (changeIndex ?? changes.count) > 0
         nextChange.isEnabled = !changes.isEmpty && (changeIndex ?? -1) < changes.count - 1
-        if documents.isEmpty && versions.isEmpty {
+        if isHistory && versions.isEmpty {
             changeCount.stringValue = "Нет снимков"
         } else if let changeIndex {
             changeCount.stringValue = "\(changeIndex + 1) из \(changes.count)"
@@ -338,7 +349,10 @@ final class HistoryWindow: NSWindowController {
     @objc private func compare() {
         let left: String
         let right: String
-        if documents.isEmpty {
+        if let diskComparison {
+            left = diskComparison.disk
+            right = diskComparison.editor
+        } else if isHistory {
             left = versions.indices.contains(oldMenu.indexOfSelectedItem) ? versions[oldMenu.indexOfSelectedItem].text : ""
             right = newMenu.indexOfSelectedItem > 0 ? versions[newMenu.indexOfSelectedItem - 1].text : current
         } else {
@@ -349,7 +363,7 @@ final class HistoryWindow: NSWindowController {
         newLines = LineIndex(right)
         let oldText = lines(in: left as NSString, at: oldLines)
         let newText = lines(in: right as NSString, at: newLines)
-        let difference = documents.isEmpty && versions.isEmpty ? [] : Array(newText.difference(from: oldText))
+        let difference = isHistory && versions.isEmpty ? [] : Array(newText.difference(from: oldText))
         var deleted = Set<Int>()
         var inserted = Set<Int>()
         for change in difference {
@@ -389,7 +403,8 @@ final class HistoryWindow: NSWindowController {
     private func lines(in source: NSString, at index: LineIndex) -> [String] {
         index.starts.enumerated().map { line, start in
             let end = line + 1 < index.starts.count ? index.starts[line + 1] : source.length
-            return source.substring(with: NSRange(location: start, length: end - start)).trimmingCharacters(in: .newlines)
+            let text = source.substring(with: NSRange(location: start, length: end - start))
+            return diskComparison != nil ? text : text.trimmingCharacters(in: .newlines)
         }
     }
 

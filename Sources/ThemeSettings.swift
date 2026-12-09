@@ -187,6 +187,14 @@ enum SourceLineNumbersPreference {
     }
 }
 
+enum SourceAutoIndent {
+    private static let key = "SourceAutoIndent"
+    static var enabled: Bool {
+        get { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: key) }
+    }
+}
+
 enum SourceTabWidth {
     static let didChange = Notification.Name("PrismSourceTabWidthDidChange")
     static let options = 1...16
@@ -244,6 +252,8 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
                                          action: #selector(changeCloseButton))
     private lazy var history = NSButton(checkboxWithTitle: "Записывать историю версий", target: self,
                                         action: #selector(changeHistory))
+    private lazy var recoverDrafts = NSButton(checkboxWithTitle: "Хранить локальные копии несохранённых вкладок",
+                                               target: self, action: #selector(changeDraftRecovery))
     private let appearance = NSSegmentedControl()
     private let mode = NSSegmentedControl()
     private var presetButtons: [NSButton] = []
@@ -252,6 +262,9 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
     private let apply = NSButton(title: "Применить", target: nil, action: nil)
     private lazy var lineNumbers = NSButton(checkboxWithTitle: "Номера строк в редакторе", target: self,
                                             action: #selector(changeLineNumbers))
+
+    private lazy var autoIndent = NSButton(checkboxWithTitle: "Сохранять отступ при Enter", target: self,
+                                           action: #selector(changeAutoIndent))
 
     private lazy var tabWidth: NSPopUpButton = {
         let control = NSPopUpButton()
@@ -313,12 +326,16 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
 
         addPage(.general, controls: [closeTab, detail("Если выключено, красная кнопка завершает Prism.")])
         addPage(.editor, controls: [
-            lineNumbers, detail("Показывать номера слева от исходного текста."),
+            lineNumbers,
+            autoIndent,
             row("Ширина табуляции", tabWidth),
-            detail("В столбцах. Применяется к исходнику, отступам и операциям над столбцами во всех вкладках.")
+            detail("В столбцах, для всех вкладок.")
         ])
         addPage(.appearance, controls: [makeAppearanceControls()])
-        addPage(.history, controls: [history, detail("Отключение записи не удаляет уже сохранённые версии.")])
+        addPage(.history, controls: [
+            history, detail("Сохранённые версии останутся после отключения."),
+            recoverDrafts, detail("До 24 черновиков на 24 часа, только на этом Mac. Отключение их не удаляет.")
+        ])
         sidebar.dataSource = self
         sidebar.delegate = self
         sidebar.reloadData()
@@ -339,7 +356,7 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
         let settings = NSStackView()
         settings.orientation = .vertical
         settings.alignment = .leading
-        settings.spacing = 10
+        settings.spacing = 8
 
         appearance.segmentCount = ThemeConfiguration.Appearance.allCases.count
         for appearanceMode in ThemeConfiguration.Appearance.allCases {
@@ -384,20 +401,20 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
             well.toolTip = title
             well.target = self
             well.action = #selector(changeColors)
-            well.widthAnchor.constraint(equalToConstant: 55).isActive = true
+            well.widthAnchor.constraint(equalToConstant: 56).isActive = true
             let label = NSTextField(labelWithString: title)
             label.font = .systemFont(ofSize: 10, weight: .medium)
             label.textColor = .secondaryLabelColor
             let column = NSStackView(views: [well, label])
             column.orientation = .vertical
             column.alignment = .centerX
-            column.spacing = 5
+            column.spacing = 4
             return column
         })
         swatches.distribution = .fillEqually
         settings.addArrangedSubview(swatches)
         settings.addArrangedSubview(sample)
-        sample.heightAnchor.constraint(equalToConstant: 81).isActive = true
+        sample.heightAnchor.constraint(equalToConstant: 80).isActive = true
 
         let separator = NSBox()
         separator.boxType = .separator
@@ -428,14 +445,14 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
         let content = NSStackView(views: [heading] + controls)
         content.orientation = .vertical
         content.alignment = .leading
-        content.spacing = 10
+        content.spacing = 12
         let panel = NSView()
         content.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(content)
         NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: panel.topAnchor, constant: 22),
-            content.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 22),
-            content.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -22)
+            content.topAnchor.constraint(equalTo: panel.topAnchor, constant: 24),
+            content.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 24),
+            content.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -24)
         ])
         if page == .appearance, let form = controls.first {
             form.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
@@ -460,12 +477,15 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
         label.lineBreakMode = .byTruncatingTail
         let image = NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+        image?.isTemplate = true
         let icon = NSImageView(image: image ?? NSImage())
+        icon.contentTintColor = .secondaryLabelColor
+        icon.setAccessibilityElement(false)
         icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
         let rowView = NSStackView(views: [icon, label])
         rowView.alignment = .centerY
-        rowView.spacing = 7
-        rowView.edgeInsets = NSEdgeInsets(top: 0, left: 7, bottom: 0, right: 4)
+        rowView.spacing = 8
+        rowView.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 4)
         return rowView
     }
 
@@ -487,12 +507,21 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
     private func refreshPreferences() {
         closeTab.state = DocumentWindow.redButtonQuits ? .off : .on
         history.state = VersionHistory.shared.recordingEnabled ? .on : .off
+        recoverDrafts.state = DraftRecovery.enabled ? .on : .off
         updateLineNumbersControl()
         updateTabWidthControl()
+        autoIndent.state = SourceAutoIndent.enabled ? .on : .off
     }
 
     @objc private func changeCloseButton() {
         UserDefaults.standard.set(closeTab.state == .on, forKey: "RedButtonClosesTab")
+    }
+
+    @objc private func changeDraftRecovery() {
+        DraftRecovery.enabled = recoverDrafts.state == .on
+        if DraftRecovery.enabled {
+            for case let document as TextDocument in NSDocumentController.shared.documents { document.scheduleRecoveryDraft() }
+        }
     }
 
     @objc private func changeHistory() {
@@ -520,7 +549,7 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
 
     private func row(_ title: String, _ control: NSView) -> NSStackView {
         let label = NSTextField(labelWithString: title)
-        label.widthAnchor.constraint(equalToConstant: 142).isActive = true
+        label.widthAnchor.constraint(equalToConstant: 140).isActive = true
         let stack = NSStackView(views: [label, control])
         stack.alignment = .centerY
         stack.spacing = 12
@@ -588,6 +617,10 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewData
 
     @objc private func updateLineNumbersControl() {
         lineNumbers.state = SourceLineNumbersPreference.enabled ? .on : .off
+    }
+
+    @objc private func changeAutoIndent() {
+        SourceAutoIndent.enabled = autoIndent.state == .on
     }
 
     @objc private func changeTabWidth() {

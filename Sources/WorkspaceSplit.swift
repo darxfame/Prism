@@ -10,12 +10,83 @@ final class WorkspaceSplit {
     private(set) weak var selectedRight: DocumentWindow?
     private(set) var rightHasFocus = false
     private var fraction: CGFloat = 0.5
+    private(set) var syncVertical = false
+    private(set) var syncHorizontal = false
+    private var scrollOffset: NSPoint?
+    private var scrollBounds: (left: NSRect, right: NSRect)?
+    private var synchronizingScroll = false
     private let restoreNativeTabs: Bool
     var host: DocumentWindow? { primaryWindow }
+    var rightWindows: [DocumentWindow] { right }
 
-    init(primary: PrismWindowTabs, restoreNativeTabs: Bool) {
+    var dividerFraction: CGFloat { presentation?.fraction ?? fraction }
+
+    init(primary: PrismWindowTabs, restoreNativeTabs: Bool, fraction: CGFloat = 0.5) {
         self.primary = primary
         self.restoreNativeTabs = restoreNativeTabs
+        self.fraction = fraction
+    }
+
+    private var sourcePair: (left: NSScrollView, right: NSScrollView)? {
+        guard presentation != nil, let left = primaryWindow?.ownEditor?.workspaceSource,
+              let right = selectedRight?.ownEditor?.workspaceSource else { return nil }
+        return (left, right)
+    }
+
+    func canSyncScroll(vertical: Bool) -> Bool {
+        guard let pair = sourcePair else { return false }
+        return vertical || (pair.left.hasHorizontalScroller && pair.right.hasHorizontalScroller)
+    }
+
+    func toggleScrollSync(vertical: Bool) {
+        guard canSyncScroll(vertical: vertical) else { return }
+        if vertical { syncVertical.toggle() } else { syncHorizontal.toggle() }
+        resetScrollSync()
+    }
+
+    func resetScrollSync() {
+        guard let pair = sourcePair else {
+            scrollBounds = nil
+            scrollOffset = nil
+            return
+        }
+        let left = pair.left.contentView.bounds
+        let right = pair.right.contentView.bounds
+        scrollBounds = (left, right)
+        scrollOffset = NSPoint(x: right.minX - left.minX, y: right.minY - left.minY)
+    }
+
+    func sourceDidScroll(_ source: NSScrollView) {
+        guard !synchronizingScroll, syncVertical || syncHorizontal, let pair = sourcePair,
+              source === pair.left || source === pair.right else { return }
+        let left = pair.left.contentView.bounds
+        let right = pair.right.contentView.bounds
+        guard let previous = scrollBounds, let offset = scrollOffset,
+              previous.left.size == left.size, previous.right.size == right.size else {
+            resetScrollSync()
+            return
+        }
+        let fromLeft = source === pair.left
+        let previousOrigin = (fromLeft ? previous.left : previous.right).origin
+        let currentOrigin = (fromLeft ? left : right).origin
+        let origin = source.contentView.constrainBoundsRect(source.contentView.bounds).origin
+        let target = fromLeft ? pair.right : pair.left
+        let direction: CGFloat = fromLeft ? 1 : -1
+        var bounds = target.contentView.bounds
+        if syncVertical, currentOrigin.y != previousOrigin.y {
+            bounds.origin.y = origin.y + direction * offset.y
+        }
+        if syncHorizontal, pair.left.hasHorizontalScroller, pair.right.hasHorizontalScroller, currentOrigin.x != previousOrigin.x {
+            bounds.origin.x = origin.x + direction * offset.x
+        }
+        let constrained = target.contentView.constrainBoundsRect(bounds).origin
+        if constrained != target.contentView.bounds.origin {
+            synchronizingScroll = true
+            target.contentView.scroll(to: constrained)
+            target.reflectScrolledClipView(target.contentView)
+            synchronizingScroll = false
+        }
+        scrollBounds = (pair.left.contentView.bounds, pair.right.contentView.bounds)
     }
 
     func attach(to window: DocumentWindow) {
@@ -36,6 +107,7 @@ final class WorkspaceSplit {
         restoreRightEditor(from: old)
         if let editor = old.takeLeft() { primaryWindow?.contentViewController = editor }
         presentation = nil
+        resetScrollSync()
     }
 
     func focus(right: Bool) {
@@ -75,6 +147,7 @@ final class WorkspaceSplit {
         guard let presentation else { return }
         presentation.updateRightTabs(right.map(\.workspaceTab), selected: selectedRight.map(ObjectIdentifier.init))
         guard presentation.rightOwner !== selectedRight || presentation.rightEditor == nil else { return }
+        defer { resetScrollSync() }
         restoreRightEditor(from: presentation)
         if let window = selectedRight, let editor = window.ownEditor {
             window.contentViewController = nil
@@ -101,9 +174,95 @@ final class WorkspaceSplit {
         window.setSearchExpanded(false)
         window.rightWorkspace = self
         right.append(window)
+        right = DocumentWindow.pinnedFirst(right)
         if window.isVisible { window.orderOut(nil) }
         selectRight(window, foreground: foreground)
         return true
+    }
+
+    func reorderRightByPin() {
+        right = DocumentWindow.pinnedFirst(right)
+        refreshRight()
+    }
+
+    func sortRight(by order: TabSort, ascending: Bool) {
+        right = DocumentWindow.sortUnpinned(right, by: order, ascending: ascending)
+        refreshRight()
+    }
+
+    func canMoveTab(_ window: DocumentWindow) -> Bool {
+        guard let host = primaryWindow, let primary, host.attachedSheet == nil,
+              window.ownEditor != nil, window.attachedSheet == nil,
+              !window.styleMask.contains(.fullScreen) else { return false }
+        if window.rightWorkspace === self { return right.contains { $0 === window } }
+        guard window.prismTabs === primary else { return false }
+        return window !== host || replacementForHost(in: primary, excluding: window) != nil
+    }
+
+    private func replacementForHost(in primary: PrismWindowTabs, excluding window: DocumentWindow) -> DocumentWindow? {
+        let candidates = primary.windows
+        guard let index = candidates.firstIndex(where: { $0 === window }) else { return nil }
+        return (Array(candidates.dropFirst(index + 1)) + Array(candidates.prefix(index).reversed())).first {
+            $0.ownEditor != nil && $0.attachedSheet == nil && !$0.styleMask.contains(.fullScreen)
+        }
+    }
+
+    @discardableResult
+    func moveTab(_ window: DocumentWindow, foreground: Bool = true) -> Bool {
+        guard canMoveTab(window), let primary else { return false }
+        if window.rightWorkspace === self {
+            focus(right: false)
+            removeRight(window)
+            primary.insert(window)
+            primary.select(window, foreground: foreground)
+            if foreground { window.ownEditor?.focusWorkspaceContent() }
+            return true
+        }
+        if window === primaryWindow {
+            guard let replacement = replacementForHost(in: primary, excluding: window) else { return false }
+            primary.select(replacement, foreground: foreground)
+        }
+        return addRight(window, foreground: foreground)
+    }
+
+    @discardableResult
+    func receiveTab(_ id: ObjectIdentifier, before next: ObjectIdentifier?, onRight: Bool, perform: Bool,
+                    foreground: Bool = true) -> Bool {
+        guard let host = primaryWindow, host.attachedSheet == nil, let primary else { return false }
+        let left = primary.windows
+        guard let source = (left + right).first(where: { ObjectIdentifier($0) == id }),
+              source.attachedSheet == nil,
+              let order = PrismWindowTabs.dropping(source, before: next, in: onRight ? right : left) else { return false }
+        let transfer = (source.rightWorkspace === self) != onRight
+        if transfer, !canMoveTab(source) { return false }
+        guard perform else { return true }
+        if transfer, !moveTab(source, foreground: foreground) { return false }
+        if onRight { right = order; refreshRight() }
+        else { primary.applyDroppedOrder(order) }
+        return true
+    }
+
+    func transferItem(for window: DocumentWindow) -> NSMenuItem {
+        let title = window.rightWorkspace === self ? "Перенести вкладку в левую группу" : "Перенести вкладку в правую группу"
+        let item = NSMenuItem(title: title, action: #selector(transferTab(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = window
+        item.isEnabled = canMoveTab(window)
+        return item
+    }
+
+    @objc private func transferTab(_ item: NSMenuItem) {
+        if let window = item.representedObject as? DocumentWindow { moveTab(window) }
+    }
+
+    func rightTabMenu(_ id: ObjectIdentifier) -> NSMenu? {
+        guard let window = right.first(where: { ObjectIdentifier($0) == id }) else { return nil }
+        let menu = NSMenu(title: "Вкладка")
+        menu.autoenablesItems = false
+        menu.addItem(transferItem(for: window))
+        menu.addItem(.separator())
+        window.appendTabCustomization(to: menu)
+        return menu
     }
 
     func removeRight(_ window: DocumentWindow) {
@@ -224,13 +383,19 @@ final class WorkspaceSplit {
         }
     }
 
+    func rightTabUnpinned(_ id: ObjectIdentifier) {
+        guard primaryWindow?.attachedSheet == nil else { return }
+        right.first(where: { ObjectIdentifier($0) == id })?.setWorkspaceTabPinned(false)
+    }
+
     func rightTabClosed(_ id: ObjectIdentifier) {
-        guard let window = right.first(where: { ObjectIdentifier($0) == id }), primaryWindow?.attachedSheet == nil else { return }
+        guard let window = right.first(where: { ObjectIdentifier($0) == id }),
+              !window.workspaceTabPinned, primaryWindow?.attachedSheet == nil else { return }
         selectRight(window)
         (NSApp.delegate as? ApplicationDelegate)?.closeDocument(in: window)
     }
 
-    var movableLeftTabs: [DocumentWindow] { primary?.windows.filter { $0 !== primaryWindow } ?? [] }
+    var movableLeftTabs: [DocumentWindow] { primary?.windows.filter(canMoveTab) ?? [] }
 }
 
 private final class SplitPresentation: NSViewController, NSSplitViewDelegate {
@@ -245,7 +410,8 @@ private final class SplitPresentation: NSViewController, NSSplitViewDelegate {
     private(set) var rightEditor: EditorController?
     private(set) weak var rightOwner: DocumentWindow?
     var fraction: CGFloat {
-        split.bounds.width > 0 ? left.frame.width / split.bounds.width : 0.5
+        initialFraction ?? (split.bounds.width > split.dividerThickness
+            ? left.frame.width / (split.bounds.width - split.dividerThickness) : 0.5)
     }
 
     init(workspace: WorkspaceSplit, initialFraction: CGFloat) {
@@ -297,13 +463,20 @@ private final class SplitPresentation: NSViewController, NSSplitViewDelegate {
         ])
         rightTabs.onSelect = { [weak self] id, modifiers in self?.workspace?.rightTabSelected(id, modifiers: modifiers) }
         rightTabs.onClose = { [weak self] id in self?.workspace?.rightTabClosed(id) }
+        rightTabs.onUnpin = { [weak self] id in self?.workspace?.rightTabUnpinned(id) }
+        rightTabs.onDrop = { [weak self] id, next, perform in
+            self?.workspace?.receiveTab(id, before: next, onRight: true, perform: perform) == true
+        }
+        rightTabs.onMenu = { [weak self] id in self?.workspace?.rightTabMenu(id) }
     }
 
     override func viewDidLayout() {
         super.viewDidLayout()
         if let value = initialFraction, split.bounds.width > 10 {
             initialFraction = nil
-            split.setPosition(split.bounds.width * value - split.dividerThickness / 2, ofDividerAt: 0)
+            let width = split.bounds.width - split.dividerThickness
+            let minimum = min(220, split.bounds.width / 3)
+            split.setPosition(min(width - minimum, max(minimum, width * value)), ofDividerAt: 0)
         }
     }
 
@@ -382,7 +555,7 @@ private final class SplitPresentation: NSViewController, NSSplitViewDelegate {
     @objc private func openRight() { workspace?.openFiles() }
     @objc private func newRight() { workspace?.newDocument() }
     @objc private func moveTabToRight(_ sender: NSMenuItem) {
-        if let window = sender.representedObject as? DocumentWindow { _ = workspace?.addRight(window) }
+        if let window = sender.representedObject as? DocumentWindow { workspace?.moveTab(window) }
     }
 
     @objc private func rightMenu(_ sender: NSButton) {

@@ -56,16 +56,20 @@ struct DocumentSearch {
     }
 
     func matchOffsets(in text: String, scope: NSRange?, limit: Int) throws -> [Int] {
-        var offsets: [Int] = []
+        try matchRanges(in: text, scope: scope, limit: limit, includesEmpty: true).map(\.location)
+    }
+
+    func matchRanges(in text: String, scope: NSRange?, limit: Int, includesEmpty: Bool = false) throws -> [NSRange] {
+        var ranges: [NSRange] = []
         expression.enumerateMatches(in: text, options: contextualBounds, range: scope ?? fullRange(of: text)) { result, _, stop in
             guard !Task.isCancelled else { stop.pointee = true; return }
-            guard let result else { return }
-            offsets.append(result.range.location)
-            if offsets.count > limit { stop.pointee = true }
+            guard let result, includesEmpty || result.range.length > 0 else { return }
+            ranges.append(result.range)
+            if ranges.count > limit { stop.pointee = true }
         }
         try Task.checkCancellation()
-        guard offsets.count <= limit else { throw WorkspaceSearchError.tooManyMatches }
-        return offsets
+        guard ranges.count <= limit else { throw WorkspaceSearchError.tooManyMatches }
+        return ranges
     }
 
     func matches(in text: String, replacingWith replacement: String?, limit: Int) throws -> [WorkspaceMatch] {
@@ -98,6 +102,7 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
     private weak var editor: NSTextView?
     private let revealInSource: ((Int) -> Void)?
     private let bookmarkMatches: (([Int]) -> Int)?
+    private let markMatches: (([NSRange], SearchMarkColor) -> Bool)?
     private let query = NSTextField(string: "")
     private let replacement = NSTextField(string: "")
     private let status = NSTextField(labelWithString: "")
@@ -113,10 +118,12 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
     private var scan: Task<Void, Never>?
 
     init(editor: NSTextView, initialQuery: String, revealInSource: ((Int) -> Void)? = nil,
-         bookmarkMatches: (([Int]) -> Int)? = nil) {
+         bookmarkMatches: (([Int]) -> Int)? = nil,
+         markMatches: (([NSRange], SearchMarkColor) -> Bool)? = nil) {
         self.editor = editor
         self.revealInSource = revealInSource
         self.bookmarkMatches = bookmarkMatches
+        self.markMatches = markMatches
         let selection = editor.selectedRange()
         selectionScope = selection.length > 0 ? selection : nil
         super.init(window: NSPanel(contentRect: NSRect(x: 0, y: 0, width: 610, height: 253),
@@ -162,6 +169,11 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
         let bookmark = NSButton(title: "Отметить найденные строки", target: self, action: #selector(bookmarkMatchingLines))
         bookmark.toolTip = "Добавить закладки на строки с совпадениями, не удаляя существующие."
         bookmark.isEnabled = bookmarkMatches != nil
+        let color = NSButton(title: "Отметить цветом…", target: self, action: #selector(chooseMarkColor(_:)))
+        color.isEnabled = markMatches != nil
+        color.toolTip = "Подсветить совпадения, не добавляя закладки и не меняя текст."
+        let markActions = NSStackView(views: [bookmark, color])
+        markActions.spacing = 8
         let history = SearchHistoryButton { [weak self] value in
             self?.query.stringValue = value
             self?.resetMatch()
@@ -170,7 +182,7 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
         query.setContentHuggingPriority(.defaultLow, for: .horizontal)
         buttons.spacing = 6
         status.textColor = .secondaryLabelColor
-        let content = NSStackView(views: [queryRow, replacement, options, scope, status, buttons, bookmark])
+        let content = NSStackView(views: [queryRow, replacement, options, scope, status, buttons, markActions])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 8
@@ -296,6 +308,42 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
                 self.status.stringValue = marked == 0 ? "Совпадений нет." : "Строк с закладками по этому запросу: \(marked)"
             case .failure(let error):
                 self.status.stringValue = error.localizedDescription
+            }
+        }
+    }
+
+    @objc private func chooseMarkColor(_ sender: NSButton) {
+        let menu = NSMenu(title: "Цвет метки")
+        for color in SearchMarkColor.allCases {
+            let item = menu.addItem(withTitle: color.title, action: #selector(markMatchingText(_:)), keyEquivalent: "")
+            item.tag = color.rawValue
+            item.target = self
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -3), in: sender)
+    }
+
+    @objc private func markMatchingText(_ item: NSMenuItem) {
+        guard let color = SearchMarkColor(rawValue: item.tag), let editor, let search = search() else { return }
+        let source = editor.string
+        let selection = scope
+        status.stringValue = "Поиск совпадений…"
+        scan = Task { @MainActor [weak self] in
+            let worker = Task.detached(priority: .userInitiated) {
+                try search.matchRanges(in: source, scope: selection, limit: SearchMarks.limit)
+            }
+            do {
+                let ranges = try await withTaskCancellationHandler(operation: { try await worker.value },
+                                                                   onCancel: { worker.cancel() })
+                guard let self, !Task.isCancelled, self.editor?.string.utf8.elementsEqual(source.utf8) == true else { return }
+                if ranges.isEmpty {
+                    self.status.stringValue = "Нет совпадений ненулевой длины."
+                } else if self.markMatches?(ranges, color) == true {
+                    self.status.stringValue = "Совпадений отмечено: \(ranges.count)."
+                } else {
+                    self.status.stringValue = "Лимит меток этого цвета. Очистите их и повторите поиск."
+                }
+            } catch {
+                if !Task.isCancelled { self?.status.stringValue = "Не удалось отметить совпадения: лимит \(SearchMarks.limit)." }
             }
         }
     }
