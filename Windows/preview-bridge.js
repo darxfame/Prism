@@ -53,6 +53,7 @@ window.addEventListener("message", event => {
 });
 window.addEventListener("DOMContentLoaded", () => {
     parent.postMessage({kind:"ready"},editorOrigin);
+    document.addEventListener("pointerdown",() => parent.postMessage({kind:"focus"},editorOrigin));
     document.addEventListener("click", event => {
         const link = event.target.closest("a");
         if (link && !link.getAttribute("href")?.startsWith("#")) event.preventDefault();

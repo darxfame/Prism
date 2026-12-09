@@ -1,15 +1,14 @@
 "use strict";
 
-function createEditorTools(revealSource) {
+function createEditorTools(scope,revealSource) {
     let editor;
-    const $ = id => document.getElementById(id);
+    const $ = id => scope.querySelector("[data-ui="+id+"]");
     const gutter = $("gutter"), form = $("find-bar"), query = $("query"), replacement = $("replacement");
-    const result = $("find-result"), numbers = $("numbers");
-    let showNumbers = localStorage.getItem("prism.lineNumbers") === "1";
+    const result = $("find-result");
+    let showNumbers = false;
     let lastText, lineCount = 1;
 
     function refresh() {
-        numbers.setAttribute("aria-pressed", String(showNumbers));
         gutter.hidden = !showNumbers;
         if (!showNumbers || !editor?.clientHeight) return;
         if (lastText !== editor.value) {
@@ -139,16 +138,9 @@ function createEditorTools(revealSource) {
         }
     }
 
-    function toggleNumbers() {
-        showNumbers = !showNumbers;
-        localStorage.setItem("prism.lineNumbers",showNumbers?"1":"0");
-        refresh();
-    }
     function closeFind() { form.hidden = true; editor.focus(); }
-    const actions = {find:openFind,findNext:() => find(),findPrev:() => find(true),numbers:toggleNumbers};
+    const actions = {find:openFind,findNext:() => find(),findPrev:() => find(true)};
     for (const name of ["moveUp","moveDown","duplicate","deleteLines","joinLines","sortLines","trimLines"]) actions[name] = () => editLines(name);
-    $("find").addEventListener("click",openFind);
-    numbers.addEventListener("click",toggleNumbers);
     $("find-close").addEventListener("click",closeFind);
     $("find-prev").addEventListener("click",() => find(true));
     $("replace-next").addEventListener("click",() => substitute(false));
@@ -169,17 +161,19 @@ function createEditorTools(revealSource) {
             editor?.removeEventListener("scroll",refresh);
             editor?.removeEventListener("input",refresh);
             editor = input;
-            editor.addEventListener("keydown",escape);
-            editor.addEventListener("scroll",refresh);
-            editor.addEventListener("input",refresh);
-            observer.observe(editor);
+            if (editor) {
+                editor.addEventListener("keydown",escape);
+                editor.addEventListener("scroll",refresh);
+                editor.addEventListener("input",refresh);
+                observer.observe(editor);
+            }
             result.textContent = "";
         }
         refresh();
     }
-    return {refresh,setEditor,command(name) {
+    return {refresh,setEditor,setNumbers(value) { showNumbers = value; refresh(); },command(name) {
         if (!Object.hasOwn(actions,name)) return false;
-        if (editor || name === "numbers") actions[name]();
+        if (editor) actions[name]();
         return true;
     }};
 }

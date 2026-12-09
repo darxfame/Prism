@@ -22,6 +22,7 @@
     <div class="tools" aria-label="Режим просмотра">
       <button data-view="source" aria-pressed="false">Исходник</button>
       <button data-view="split" aria-pressed="true">Рядом</button>
+      <button data-view="stack" aria-pressed="false">Снизу</button>
       <button data-view="reading" aria-pressed="false">Чтение</button>
     </div>
     <div class="tools" aria-label="Масштаб">
@@ -30,55 +31,69 @@
       <button id="zoom-in" title="Увеличить (Ctrl + колесо вверх)" aria-label="Увеличить масштаб">+</button>
       <button id="ruler-toggle" title="Линейки чтения (Ctrl+Shift+U)" aria-pressed="false">Линейки</button>
     </div>
+    <div class="tools" aria-label="Рабочие группы">
+      <button id="workspace-split" aria-pressed="false" title="Разделить рабочую область на две группы">Split</button>
+      <button id="workspace-move" disabled title="Перенести вкладку в другую группу">Перенести</button>
+    </div>
     <select id="outline" aria-label="Оглавление">
       <option value="">Оглавление</option>
     </select>
   </header>
-  <nav id="tabs" aria-label="Открытые файлы"></nav>
-  <main data-view="split">
-    <section id="source-pane" aria-label="Редактор исходника">
-      <form id="find-bar" role="search" hidden>
-        <input id="query" type="search" aria-label="Найти" placeholder="Найти">
+  <main id="workspace">
+    <section class="group" id="left-group" aria-label="Левая группа"></section>
+    <div id="workspace-divider" role="separator" aria-label="Ширина левой группы"
+      aria-orientation="vertical" aria-valuemin="25" aria-valuemax="75" aria-valuenow="50"
+      tabindex="0" hidden></div>
+    <section class="group" id="right-group" aria-label="Правая группа" hidden></section>
+  </main>
+  <div id="buffers"></div>
+  <template id="group-template">
+  <nav data-ui="tabs" aria-label="Открытые файлы"></nav>
+  <div class="document-panes" data-view="split">
+    <section data-ui="source-pane" aria-label="Редактор исходника">
+      <form data-ui="find-bar" role="search" hidden>
+        <input data-ui="query" type="search" aria-label="Найти" placeholder="Найти">
         <button type="submit" title="Следующее совпадение (Enter)">Далее</button>
-        <button type="button" id="find-prev" title="Предыдущее совпадение (Shift+Enter)">Назад</button>
-        <label><input id="find-case" type="checkbox"> Регистр</label>
-        <label><input id="find-word" type="checkbox"> Целые слова</label>
-        <button type="button" id="find-close" title="Закрыть поиск (Esc)" aria-label="Закрыть поиск">×</button>
-        <input id="replacement" type="text" aria-label="Заменить на" placeholder="Заменить на">
-        <button type="button" id="replace-next">Заменить</button>
-        <button type="button" id="replace-all">Заменить все</button>
-        <output id="find-result" aria-live="polite"></output>
+        <button type="button" data-ui="find-prev" title="Предыдущее совпадение (Shift+Enter)">Назад</button>
+        <label><input data-ui="find-case" type="checkbox"> Регистр</label>
+        <label><input data-ui="find-word" type="checkbox"> Целые слова</label>
+        <button type="button" data-ui="find-close" title="Закрыть поиск (Esc)" aria-label="Закрыть поиск">×</button>
+        <input data-ui="replacement" type="text" aria-label="Заменить на" placeholder="Заменить на">
+        <button type="button" data-ui="replace-next">Заменить</button>
+        <button type="button" data-ui="replace-all">Заменить все</button>
+        <output data-ui="find-result" aria-live="polite"></output>
       </form>
-      <div id="source-body">
-        <div id="gutter" aria-hidden="true" hidden></div>
-        <textarea id="source" wrap="off" spellcheck="false" aria-label="Исходный текст"></textarea>
+      <div data-ui="source-body">
+        <div data-ui="gutter" aria-hidden="true" hidden></div>
+        <textarea data-ui="source" wrap="off" spellcheck="false" aria-label="Исходный текст"></textarea>
       </div>
     </section>
-    <section id="preview-pane" aria-label="Область чтения">
-      <div id="ruler-controls" hidden>
+    <section data-ui="preview-pane" aria-label="Область чтения">
+      <div data-ui="ruler-controls" hidden>
         <label>Текст
-          <select id="alignment" aria-label="Выравнивание текста">
+          <select data-ui="alignment" aria-label="Выравнивание текста">
             <option value="left">Слева</option><option value="center">По центру</option>
             <option value="right">Справа</option><option value="justify">По ширине</option>
           </select>
         </label>
-        <label>Абзац <input id="indent" type="number" min="-80" max="100" step="4" value="0"
+        <label>Абзац <input data-ui="indent" type="number" min="-80" max="100" step="4" value="0"
           title="Положительное число — отступ первой строки; отрицательное — висячий отступ"></label>
-        <button id="ruler-reset" title="Сбросить поля, высоту и отступ">Сбросить</button>
+        <button data-ui="ruler-reset" title="Сбросить поля, высоту и отступ">Сбросить</button>
       </div>
-      <div id="horizontal-ruler" aria-label="Поля чтения" hidden>
-        <span id="ruler-span" aria-hidden="true"></span>
-        <button id="ruler-left" role="slider" aria-label="Левая граница чтения" title="Левое поле"></button>
-        <button id="ruler-right" role="slider" aria-label="Правая граница чтения" title="Правое поле"></button>
+      <div data-ui="horizontal-ruler" aria-label="Поля чтения" hidden>
+        <span data-ui="ruler-span" aria-hidden="true"></span>
+        <button data-ui="ruler-left" role="slider" aria-label="Левая граница чтения" title="Левое поле"></button>
+        <button data-ui="ruler-right" role="slider" aria-label="Правая граница чтения" title="Правое поле"></button>
       </div>
-      <div id="preview-surface">
-        <iframe id="preview" title="Предпросмотр Markdown" sandbox="allow-scripts allow-same-origin" src="prism://preview/Preview.html"></iframe>
-        <div id="vertical-ruler" aria-label="Высота чтения" hidden>
-          <button id="ruler-height" role="slider" aria-label="Высота области чтения" aria-orientation="vertical"></button>
+      <div data-ui="preview-surface">
+        <iframe data-ui="preview" title="Предпросмотр Markdown" sandbox="allow-scripts allow-same-origin" ></iframe>
+        <div data-ui="vertical-ruler" aria-label="Высота чтения" hidden>
+          <button data-ui="ruler-height" role="slider" aria-label="Высота области чтения" aria-orientation="vertical"></button>
         </div>
       </div>
     </section>
-  </main>
+  </div>
+  </template>
   <footer>
     <span id="filename">Без названия</span>
     <span id="status" role="status"></span>

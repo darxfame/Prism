@@ -2,9 +2,11 @@
 const {contextBridge, ipcRenderer} = require("electron");
 contextBridge.exposeInMainWorld("prism", {
     initial: () => ipcRenderer.invoke("prism:initial"),
-    open: format => ipcRenderer.invoke("prism:open", format),
+    open: (group,format) => ipcRenderer.invoke("prism:open", group, format),
     save: (id, text, as, format) => ipcRenderer.invoke("prism:save", id, text, as, format),
-    create: () => ipcRenderer.invoke("prism:new"),
+    create: group => ipcRenderer.invoke("prism:new", group),
+    split: () => ipcRenderer.invoke("prism:split"),
+    move: id => ipcRenderer.invoke("prism:move", id),
     activate: id => ipcRenderer.invoke("prism:activate", id),
     close: id => ipcRenderer.invoke("prism:close", id),
     zoom: value => ipcRenderer.invoke("prism:zoom", value),

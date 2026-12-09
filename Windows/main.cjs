@@ -27,8 +27,8 @@ const types = {".html":"text/html; charset=utf-8", ".js":"text/javascript; chars
 const imageExtensions = new Set([".png",".jpg",".jpeg",".gif",".webp",".svg",".bmp"]);
 const filters = [{name:"Markdown и текст", extensions:["md","markdown","txt","mdown"]}, {name:"Все файлы", extensions:["*"]}];
 let win, current, revision = 0, busy = false, quitConfirmed = false, startupError;
-let nextDocument = 0;
-const documents = new Map(), tabLimit = 32;
+let nextDocument = 0, focus = 0;
+const documents = new Map(), selected = [null,null], tabLimit = 32;
 let diagramWork = Promise.resolve();
 let pendingDiagrams = 0;
 
@@ -60,8 +60,9 @@ async function installProtocols() {
     await protocol.handle("rw-image", async ({url}) => {
         try {
             const uri = new URL(url);
-            if (uri.host !== "document" || uri.searchParams.get("view") !== String(current?.revision)) return missing();
-            const file = await resolveLocal(current?.root, uri.searchParams.get("path"));
+            if (uri.host !== "document") return missing();
+            const tab = previewDocument(uri.searchParams.get("view"));
+            const file = await resolveLocal(tab?.root,uri.searchParams.get("path"));
             const ext = path.extname(file).toLowerCase();
             return imageExtensions.has(ext) ? respond(await readFile(file, 8 * 1024 * 1024), types[ext]) : missing();
         } catch { return missing(); }
@@ -75,24 +76,31 @@ async function fromDisk(file, requested) {
     return {...decoded, file:real, root:path.dirname(real), original};
 }
 
-function activate(document) {
-    if (current !== document) {
-        current = document;
-        current.revision = ++revision;
-    }
+function previewDocument(token) {
+    return selected.map(id => documents.get(id)).find(tab => tab && String(tab.revision) === String(token));
 }
-function add(document) {
-    const tab = {...document, id:++nextDocument, dirty:false};
+function activate(document) {
+    current = document;
+    focus = document.group;
+    selected[focus] = document.id;
+}
+function add(document,group=0) {
+    const tab = {...document, id:++nextDocument, group, revision:++revision, dirty:false};
     documents.set(tab.id,tab);
     activate(tab);
 }
-function blank() { add({text:"",encoding:"utf8",eol:"\n"}); }
+function blank(group=0) { add({text:"",encoding:"utf8",eol:"\n"},group); }
 function samePath(a,b) { return a && b && path.relative(a,b) === ""; }
 function title(document) { return document.file ? path.basename(document.file) : "Без названия"; }
+function groupExists(group) { return group === 0 || (group === 1 && selected[1] !== null); }
+function members(group) { return [...documents.values()].filter(tab => tab.group === group); }
 function state() {
-    return {text:current.text, name:title(current), id:current.id, revision:current.revision,
-        markdown:!current.file || /\.(md|markdown|mdown|mkd|mkdn)$/i.test(current.file),
-        tabs:[...documents.values()].map(tab => ({id:tab.id,name:title(tab),dirty:tab.dirty})),error:startupError};
+    return {focus, groups:selected.map(id => {
+        const tab = documents.get(id);
+        if (!tab) return null;
+        return {id:tab.id, text:tab.text, revision:tab.revision,
+            markdown:!tab.file || /\.(md|markdown|mdown|mkd|mkdn)$/i.test(tab.file)};
+    }), tabs:[...documents.values()].map(tab => ({id:tab.id,group:tab.group,name:title(tab),dirty:tab.dirty})),error:startupError};
 }
 
 async function confirmDiscard(tab) {
@@ -131,9 +139,33 @@ function installIPC() {
         win.webContents.setZoomFactor(value);
         return win.webContents.getZoomFactor();
     });
-    handle("new", () => fileAction(async () => {
+    handle("new", group => fileAction(async () => {
+        if (!groupExists(group)) return null;
         if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
-        blank(); startupError = undefined;
+        blank(group); startupError = undefined;
+        return state();
+    }));
+    handle("split", () => fileAction(async () => {
+        if (selected[1] !== null) {
+            for (const tab of members(1)) tab.group = 0;
+            selected[1] = null;
+            // Keep the left document visible when merging groups; right tabs remain open.
+            activate(documents.get(selected[0]));
+        } else {
+            if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
+            blank(1);
+        }
+        startupError = undefined;
+        return state();
+    }));
+    handle("move", id => fileAction(async () => {
+        const tab = documents.get(id);
+        if (!tab || selected[1] === null) return null;
+        const from = tab.group, candidates = members(from).filter(peer => peer !== tab);
+        if (from === 0 && !candidates.length) throw new Error("В левой группе должна остаться хотя бы одна вкладка.");
+        if (selected[from] === id) selected[from] = candidates[0]?.id ?? null;
+        tab.group = 1-from;
+        activate(tab);
         return state();
     }));
     handle("activate", id => fileAction(async () => {
@@ -145,14 +177,22 @@ function installIPC() {
     handle("close", id => fileAction(async () => {
         const tab = documents.get(id);
         if (!tab || !await confirmDiscard(tab)) return null;
-        const order = [...documents.keys()], index = order.indexOf(id);
+        const group = tab.group, order = members(group), index = order.indexOf(tab);
         documents.delete(id);
-        if (!documents.size) blank();
-        else if (tab === current) activate(documents.get(order[index+1] ?? order[index-1]));
+        if (selected[group] === id) {
+            const next = order[index+1] ?? order[index-1];
+            if (next) activate(next);
+            else {
+                selected[group] = null;
+                if (group === 0) blank(0);
+                else activate(documents.get(selected[0]));
+            }
+        }
         startupError = undefined;
         return state();
     }));
-    handle("open", requested => fileAction(async () => {
+    handle("open", (group,requested) => fileAction(async () => {
+        if (!groupExists(group)) return null;
         if (requested !== undefined && requested !== "windows1251") throw new Error("Неизвестная кодировка.");
         const {canceled,filePaths} = await dialog.showOpenDialog(win, {filters,properties:["openFile","multiSelections"]});
         if (canceled) return null;
@@ -164,8 +204,9 @@ function installIPC() {
                 if (existing) { activate(existing); continue; }
                 if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
                 const opened = await fromDisk(real,requested);
-                if (documents.size === 1 && !current.file && !current.dirty) documents.delete(current.id);
-                add(opened);
+                const initial = documents.get(selected[group]);
+                if (members(group).length === 1 && initial && !initial.file && !initial.dirty) documents.delete(initial.id);
+                add(opened,group);
             } catch (error) { errors.push(path.basename(file)+": "+error.message); }
         }
         startupError = undefined;
@@ -174,7 +215,8 @@ function installIPC() {
     handle("save", (id, text, as, selectedEncoding) => fileAction(async () => {
         if (selectedEncoding !== undefined && (as !== true || !formats.has(selectedEncoding))) throw new Error("Неизвестная кодировка.");
         if (typeof text !== "string" || Buffer.byteLength(text) > textLimit || /\0|\r/.test(text)) throw new Error("Недопустимый текст.");
-        if (id !== current.id) throw new Error("Активная вкладка изменилась.");
+        const current = documents.get(id);
+        if (!current || selected[current.group] !== id) throw new Error("Активная вкладка изменилась.");
         let file = current.file;
         if (!file || as === true) {
             const result = await dialog.showSaveDialog(win, {filters,defaultPath:file || "Без названия.md"});
@@ -209,11 +251,12 @@ function installIPC() {
         if (trusted(event) && typeof value === "boolean" && documents.has(id)) documents.get(id).dirty = value;
     });
     handle("plantuml", (source, requested) => {
-        if (requested !== (current?.revision || 0) || pendingDiagrams >= 12) return {error:"Предпросмотр обновляется."};
-        const root = current?.root;
+        const tab = Number.isSafeInteger(requested) && previewDocument(requested);
+        if (!tab || pendingDiagrams >= 12) return {error:"Предпросмотр обновляется."};
+        const root = tab.root;
         pendingDiagrams++;
         const work = diagramWork.then(async () => {
-            if (requested !== (current?.revision || 0)) throw new Error("Документ изменился.");
+            if (previewDocument(requested) !== tab) throw new Error("Документ изменился.");
             return {svg:await diagram(source, root, java, jar)};
         });
         diagramWork = work.catch(() => {});
@@ -256,6 +299,9 @@ function installMenu() {
             {label:"Увеличить",accelerator:"CmdOrCtrl+Plus",click:command("zoomIn")},
             {label:"Уменьшить",accelerator:"CmdOrCtrl+-",click:command("zoomOut")},
             {label:"Масштаб 100 %",accelerator:"CmdOrCtrl+0",click:command("zoomReset")},
+            {type:"separator"},
+            {label:"Разделить рабочую область / объединить группы",accelerator:"CmdOrCtrl+Alt+S",click:command("split")},
+            {label:"Перенести вкладку в другую группу",click:command("move")},
             {type:"separator"}, {label:"Номера строк",click:command("numbers")}, {label:"Линейки чтения",accelerator:"CmdOrCtrl+Shift+U",click:command("rulers")}
         ]}
     ]));
@@ -278,13 +324,13 @@ async function checkReadingControls(frame) {
     if (Math.abs(win.webContents.getZoomFactor()-zoomed)>0.001) throw new Error("Plain wheel changed zoom");
     await win.webContents.executeJavaScript("document.querySelector('#ruler-toggle').click()");
     await win.webContents.executeJavaScript(
-        "document.querySelector('#ruler-left').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',shiftKey:true}));" +
-        "document.querySelector('#ruler-height').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',shiftKey:true}));");
+        "document.querySelector('[data-ui=ruler-left]').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',shiftKey:true}));" +
+        "document.querySelector('[data-ui=ruler-height]').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',shiftKey:true}));");
     await sleep();
     const margins = await frame.executeJavaScript("document.documentElement.style.getPropertyValue('--reading-left')");
-    const height = await win.webContents.executeJavaScript("document.querySelector('#preview-surface').style.getPropertyValue('--reading-height')");
+    const height = await win.webContents.executeJavaScript("document.querySelector('[data-ui=preview-surface]').style.getPropertyValue('--reading-height')");
     if (!margins.endsWith('%') || height !== "95%") throw new Error("Reading rulers did not reach preview");
-    await win.webContents.executeJavaScript("document.querySelector('#ruler-reset').click(); document.querySelector('#zoom-reset').click()");
+    await win.webContents.executeJavaScript("document.querySelector('[data-ui=ruler-reset]').click(); document.querySelector('#zoom-reset').click()");
     await sleep();
     if (win.webContents.getZoomFactor() !== 1) throw new Error("Reset zoom failed");
 }
@@ -315,16 +361,92 @@ async function checkTextEditor() {
     await waitFor(select+".value==='a\\nb  \\nβ b\\n'","Move line command failed");
     await run("document.execCommand('undo')");
     await waitFor(select+".value==='b  \\na\\nβ b\\n'","Undo after moving a line failed");
-    await run("document.querySelector('#find').click(); document.querySelector('#query').value='b';"
-        + "document.querySelector('#find-word').checked=true; document.querySelector('#replacement').value='x';"
-        + "document.querySelector('#replace-all').click(); document.querySelector('#numbers').click()");
-    await waitFor(select+".value==='x  \\na\\nβ x\\n' && document.querySelector('#gutter span')?.textContent==='1'","Replace or line numbers failed");
+    await run("document.querySelector('#find').click(); document.querySelector('[data-ui=query]').value='b';"
+        + "document.querySelector('[data-ui=find-word]').checked=true; document.querySelector('[data-ui=replacement]').value='x';"
+        + "document.querySelector('[data-ui=replace-all]').click(); document.querySelector('#numbers').click()");
+    await waitFor(select+".value==='x  \\na\\nβ x\\n' && document.querySelector('[data-ui=gutter] span')?.textContent==='1'","Replace or line numbers failed");
     await run("document.querySelector('.tab button').click()");
     await waitFor(select+".value.includes('# Prism Windows')","First tab lost its contents");
     await run("document.querySelectorAll('.tab')[1].firstChild.click()");
     await waitFor(select+".value==='x  \\na\\nβ x\\n'","Unsaved edits did not survive tab switch");
     await run(select+".focus(); document.execCommand('undo')");
     await waitFor(select+".value==='b  \\na\\nβ b\\n'","Undo history did not survive tab switch");
+}
+
+async function checkWorkspaceSplit() {
+    const run = script => win.webContents.executeJavaScript(script);
+    const wait = async (probe,message) => {
+        for (let attempt=0;attempt<65;attempt++) {
+            if (await run(probe)) return;
+            await new Promise(resolve=>setTimeout(resolve,75));
+        }
+        throw new Error(message);
+    };
+    const left = "document.querySelector('.left-buffer[data-active=true]')";
+    const right = "document.querySelector('.right-buffer[data-active=true]')";
+    await run("document.querySelector('#left-group .tab button').click()");
+    await wait(left+"?.value.includes('# Prism Windows')","Could not select the original left tab");
+    await run("document.querySelector('[data-view=stack]').click(); document.querySelector('#workspace-split').click()");
+    await wait(right+"?.value==='' && "+left+"?.value.includes('# Prism Windows')","Split duplicated or replaced the left file");
+    await wait("document.querySelector('#left-group .document-panes').dataset.view==='stack'","Opened Split changed the left document view");
+    const dir = await fs.mkdtemp(path.join(documents.get(selected[0]).root,"right-"));
+    const name = path.join(dir,"right.md");
+    await fs.writeFile(name,["# Right workspace","","- [ ] Right only","","![different local image](dot.png)","",
+        "\x60\x60\x60plantuml","!include include.puml","\x60\x60\x60"].join("\n"));
+    await fs.writeFile(path.join(dir,"include.puml"),"Alice -> Bob: Right only include\n");
+    const leftImage=await fs.readFile(path.join(documents.get(selected[0]).root,"dot.png"));
+    const imageBytes=Buffer.concat([leftImage,Buffer.from("Right fixture")]);
+    await fs.writeFile(path.join(dir,"dot.png"),imageBytes);
+    const show = dialog.showOpenDialog;
+    dialog.showOpenDialog = async () => ({canceled:false,filePaths:[name]});
+    try {
+        await run("document.querySelector('#open').click()");
+        await wait(right+"?.value.startsWith('# Right workspace')","Open did not select a different right-hand file");
+    } finally { dialog.showOpenDialog = show; }
+    const model = documents.get(selected[1]);
+    const img = await session.defaultSession.fetch("rw-image://document/?view="+model.revision+"&path=dot.png");
+    if (!img.ok || !Buffer.from(await img.arrayBuffer()).equals(imageBytes)) throw new Error("Right image path used the wrong folder");
+    await run("document.querySelector('[data-view=reading]').click()");
+    await wait("document.querySelector('#right-group .document-panes').dataset.view==='reading' && document.querySelector('#left-group .document-panes').dataset.view==='stack'",
+        "Could not set independent reading modes");
+    let headings=[];
+    for (let i=0;i<50;i++) {
+        const frames=win.webContents.mainFrame.frames.filter(frame=>frame.url===previewURL);
+        headings=await Promise.all(frames.map(frame=>frame.executeJavaScript("document.querySelector('h1')?.textContent")));
+        if (headings.includes("Prism Windows") && headings.includes("Right workspace")) break;
+        await new Promise(resolve=>setTimeout(resolve,100));
+    }
+    if (!headings.includes("Prism Windows") || !headings.includes("Right workspace")) {
+        throw new Error("Independent previews did not render both files: "+JSON.stringify(headings));
+    }
+    let rightFrame;
+    for (const candidate of win.webContents.mainFrame.frames.filter(frame=>frame.url===previewURL)) {
+        if (await candidate.executeJavaScript("document.querySelector('h1')?.textContent")==="Right workspace") rightFrame=candidate;
+    }
+    const beforeTask=await run(left+".value");
+    await run(left+".focus()");
+    let diagram=false;
+    for (let i=0;i<80;i++) {
+        diagram=await rightFrame.executeJavaScript("(() => {const uri=document.querySelector('[data-diagram=plantuml] img')?.src;"
+            +"return !!uri && atob(uri.split(',')[1]).includes('Right only include');})()");
+        if (diagram) break;
+        await new Promise(resolve=>setTimeout(resolve,125));
+    }
+    if (!diagram) throw new Error("Unfocused right preview lost its local PlantUML include");
+    await rightFrame.executeJavaScript("document.querySelector('input[data-task-line]').click()");
+    await wait(right+".value.includes('- [x] Right only')","Changing a task in the unfocused pane did not update its own document");
+    if (await run(left+".value")!==beforeTask) throw new Error("Right task changed the left document");
+    await run("document.querySelector('#right-group .tab button').focus()");
+    await run("document.querySelector('#workspace-divider').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',shiftKey:true}))");
+    await wait("document.querySelector('#left-group').getBoundingClientRect().width > document.querySelector('#right-group').getBoundingClientRect().width",
+        "Divider did not resize the workspace");
+    await run("document.querySelector('[data-view=source]').click(); "+right+".focus(); "+right+".setSelectionRange(0,0); document.execCommand('insertText',false,'unsaved ');"
+        +"document.querySelector('#workspace-move').click()");
+    await wait(left+"?.value.startsWith('unsaved # Right workspace') && document.querySelector('#right-group').hidden",
+        "Move did not preserve the edited file or close the empty group");
+    await run(left+".focus(); document.execCommand('undo')");
+    await wait(left+"?.value.startsWith('# Right workspace')","Undo did not survive moving between groups");
+    await wait("document.querySelectorAll('#left-group .tab').length===3","Moving lost an open tab");
 }
 
 async function runSmoke(report) {
@@ -352,7 +474,8 @@ async function runSmoke(report) {
                 if (!changed) throw new Error("Preview task did not update the source");
                 await checkReadingControls(frame);
                 await checkTextEditor();
-                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save\n");
+                await checkWorkspaceSplit();
+                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save, two workspace groups and split move with Undo\n");
                 return;
             }
         }
