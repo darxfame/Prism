@@ -1,23 +1,29 @@
-# Repository Guidelines
+# Руководство по репозиторию Prism
 
-## Project Structure & Module Organization
+Prism — нативный редактор Markdown, JSON, JSON-RPC, SQL и других текстовых файлов для macOS 15 и новее. Согласованный объём проекта описан в `PLAN.md`. `TODO.md` ведёт статус работ и ссылается на план.
 
-Prism is a native Markdown and text editor for macOS 15.0 and newer. The agreed product scope is in `PLAN.md`. AppKit code and the entry point are in `Sources/`. The WebKit preview and its offline Markdown parser are in `Resources/`. Document associations are in `Info.plist`. Generated app bundles and build products live in `.build/`.
+## Карта проекта
 
-## Build, Test, and Development Commands
+- `Sources/main.swift`, `Appearance.swift`, `EditorController.swift` — запуск, меню, окна, вкладки и редактор.
+- `TextDocument.swift`, `LastDocument.swift`, `VersionHistory.swift` — открытие, кодировки, сохранение, внешние изменения и история.
+- `PreviewController.swift`, `PreviewPane.swift`, `ReadingRuler.swift`, `PlantUML.swift`, `Resources/Preview.*` — мост AppKit и WebKit, исходные позиции, локальные ресурсы и диаграммы.
+- `JSONDocument.swift`, `JSONTree.swift`, `BracketCheck.swift`, `SQLWorkbench.swift` — инструменты форматов.
+- `FindReplace.swift`, `WorkspaceSearch.swift`, `WorkspaceSearchWindow.swift` — поиск и замена в файле, вкладках и папке.
+- `Tests/` — отдельная сборка проверок. `Makefile`, `Info.plist` и `Tools/Release.sh` — сборка, ассоциации и выпуск. Артефакты лежат в `.build/`.
 
-Install Xcode and JDK 21 and run commands from the workspace root. `make build` compiles and ad hoc signs the app bundle with a self-contained Java runtime. `make run` builds and launches it. `make check` verifies the bundle and runs command-line checks. `make check-preview` opens temporary windows and exercises the native editor and preview.
+## Правила изменений
 
-Use the app bundle at `.build/Prism.app` for manual checks to avoid duplicate Finder registrations. See `RELEASING.md` for distribution signing and notarization.
+Используйте четыре пробела в Swift и JavaScript. Исходный текст определяет позиции строк. Сохранение и кодировки остаются в классе документа. Сопоставление строк, BOM и переводы строк, границы WebKit и PlantUML, ассоциации документов и подпись требуют регрессионной проверки.
 
-## Coding Style & Naming Conventions
+Меняйте bundle ID, идентификаторы типов документов и версии вендорных библиотек только по явной просьбе. Обновляйте файлы `Resources/Vendor/` через `Tools/update-vendor.sh` вместе с лицензиями, версиями и контрольными суммами. Описание процесса есть в `CONTRIBUTING.md`.
 
-Use four-space indentation in Swift and JavaScript. Keep document persistence in the document class and preview behavior in the preview files. Treat the source text as the authority for line mappings. Keep third-party preview assets with their licenses under `Resources/Vendor/`.
+Интерфейс и документация проекта на русском. Сообщения коммитов — короткие, на английском, в повелительном наклонении, например `Document local setup`.
 
-## Testing Guidelines
+## Проверки и готовность
 
-The executable checks are in `Sources/Checks.swift`. Run them after changing file encoding, source mapping, or preview geometry. Check Finder file associations on the built app. For editor changes, verify both split layouts with a document that wraps very differently across the two panes.
+1. Установите Xcode и JDK 21. Запустите `make check` из корня проекта.
+2. Запустите `make check-preview` после изменений редактора, вкладок, геометрии, предпросмотра, сохранения и истории. Оконные проверки требуют графического сеанса и не запускаются на удалённой машине без экрана.
+3. Проверьте обе раскладки с разным переносом строк после изменений синхронизации, а ассоциации Finder — после изменений `Info.plist`. Для ручной проверки используйте `.build/Prism.app`.
+4. Обновите README или руководство при изменении поведения и внесите пользовательские изменения в `CHANGELOG.md`. В PR перечислите результаты проверок, добавьте ссылки на связанные задачи и скриншоты видимых изменений.
 
-## Commit & Pull Request Guidelines
-
-Use short, imperative commit subjects such as `Document local setup`. In pull requests, describe the change and how you verified it. Link related issues when available and include screenshots for visible interface changes.
+Подпись и нотарификация описаны в `RELEASING.md`.

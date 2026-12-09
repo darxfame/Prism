@@ -174,30 +174,125 @@ struct ThemeConfiguration: Equatable {
     }
 }
 
-final class ThemeSettings: NSWindowController, NSWindowDelegate {
+enum SourceLineNumbersPreference {
+    static let didChange = Notification.Name("PrismSourceLineNumbersDidChange")
+    private static let key = "ShowSourceLineNumbers"
+
+    static var enabled: Bool { UserDefaults.standard.bool(forKey: key) }
+
+    static func set(_ enabled: Bool) {
+        guard self.enabled != enabled else { return }
+        UserDefaults.standard.set(enabled, forKey: key)
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+}
+
+final class ThemeSettings: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    enum Page: Int, CaseIterable {
+        case general, editor, appearance, history
+
+        var title: String {
+            switch self {
+            case .general: return "Общие"
+            case .editor: return "Редактор"
+            case .appearance: return "Оформление"
+            case .history: return "История версий"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .general: return "gearshape"
+            case .editor: return "list.number"
+            case .appearance: return "paintpalette"
+            case .history: return "clock.arrow.circlepath"
+            }
+        }
+    }
+
+    private let sidebar = NSTableView()
+    private let pages = NSTabView()
+    private lazy var closeTab = NSButton(checkboxWithTitle: "Красная кнопка закрывает только вкладку", target: self,
+                                         action: #selector(changeCloseButton))
+    private lazy var history = NSButton(checkboxWithTitle: "Записывать историю версий", target: self,
+                                        action: #selector(changeHistory))
     private let appearance = NSSegmentedControl()
     private let mode = NSSegmentedControl()
     private var presetButtons: [NSButton] = []
     private let wells = [NSColorWell(), NSColorWell(), NSColorWell()]
     private let sample = ThemeSample()
     private let apply = NSButton(title: "Применить", target: nil, action: nil)
+    private lazy var lineNumbers = NSButton(checkboxWithTitle: "Номера строк в редакторе", target: self,
+                                            action: #selector(changeLineNumbers))
+
     private var applied = ThemeConfiguration()
     private var draft = ThemeConfiguration()
     private var dark: Bool { mode.selectedSegment == 1 }
 
     init() {
         super.init(window: NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 440, height: 416),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 418),
             styleMask: [.titled, .closable], backing: .buffered, defer: false
         ))
-        window?.title = "Цвета и оформление"
-        window?.titlebarAppearsTransparent = true
-        window?.titlebarSeparatorStyle = .none
+        window?.title = "Настройки Prism"
         window?.isReleasedWhenClosed = false
         window?.delegate = self
 
-        let background = WorkspaceBackground()
-        window?.contentView = background
+        let root = NSView()
+        window?.contentView = root
+        sidebar.style = .sourceList
+        sidebar.headerView = nil
+        sidebar.rowHeight = 28
+        sidebar.allowsEmptySelection = false
+        sidebar.setAccessibilityLabel("Разделы настроек")
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("SettingsPage"))
+        column.resizingMask = .autoresizingMask
+        sidebar.addTableColumn(column)
+        sidebar.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+
+        let navigation = NSScrollView()
+        navigation.documentView = sidebar
+        navigation.hasVerticalScroller = true
+        navigation.autohidesScrollers = true
+        let divider = NSBox()
+        divider.boxType = .separator
+        pages.tabViewType = .noTabsNoBorder
+        let layout = NSStackView(views: [navigation, divider, pages])
+        layout.alignment = .top
+        layout.spacing = 0
+        layout.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(layout)
+        NSLayoutConstraint.activate([
+            layout.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            layout.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            layout.topAnchor.constraint(equalTo: root.topAnchor),
+            layout.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            navigation.widthAnchor.constraint(equalToConstant: 168),
+            navigation.heightAnchor.constraint(equalTo: layout.heightAnchor),
+            divider.widthAnchor.constraint(equalToConstant: 1),
+            divider.heightAnchor.constraint(equalTo: layout.heightAnchor),
+            pages.heightAnchor.constraint(equalTo: layout.heightAnchor)
+        ])
+
+        addPage(.general, controls: [closeTab, detail("Если выключено, красная кнопка завершает Prism.")])
+        addPage(.editor, controls: [lineNumbers, detail("Показывать номера слева от исходного текста. Настройка сразу применяется ко всем вкладкам.")])
+        addPage(.appearance, controls: [makeAppearanceControls()])
+        addPage(.history, controls: [history, detail("Отключение записи не удаляет уже сохранённые версии.")])
+        sidebar.dataSource = self
+        sidebar.delegate = self
+        sidebar.reloadData()
+        sidebar.selectRowIndexes(IndexSet(integer: Page.general.rawValue), byExtendingSelection: false)
+        window?.initialFirstResponder = sidebar
+
+        NotificationCenter.default.addObserver(self, selector: #selector(updateLineNumbersControl),
+                                               name: SourceLineNumbersPreference.didChange, object: nil)
+        loadAppliedSettings()
+        window?.center()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func makeAppearanceControls() -> NSStackView {
         let settings = NSStackView()
         settings.orientation = .vertical
         settings.alignment = .leading
@@ -275,29 +370,89 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate {
         footer.spacing = 8
         settings.addArrangedSubview(footer)
 
-        settings.translatesAutoresizingMaskIntoConstraints = false
-        background.addSubview(settings)
         NSLayoutConstraint.activate([
-            settings.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 22),
-            settings.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -22),
-            settings.topAnchor.constraint(equalTo: background.topAnchor, constant: 20),
-            settings.bottomAnchor.constraint(lessThanOrEqualTo: background.bottomAnchor, constant: -16),
             swatches.widthAnchor.constraint(equalTo: settings.widthAnchor),
             sample.widthAnchor.constraint(equalTo: settings.widthAnchor),
             separator.widthAnchor.constraint(equalTo: settings.widthAnchor),
             footer.widthAnchor.constraint(equalTo: settings.widthAnchor)
         ])
-
-        loadAppliedSettings()
-        window?.center()
+        return settings
     }
 
-    required init?(coder: NSCoder) { nil }
+    private func addPage(_ page: Page, controls: [NSView]) {
+        let heading = NSTextField(labelWithString: page.title)
+        heading.font = .systemFont(ofSize: 20, weight: .semibold)
+        let content = NSStackView(views: [heading] + controls)
+        content.orientation = .vertical
+        content.alignment = .leading
+        content.spacing = 10
+        let panel = NSView()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        panel.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.topAnchor.constraint(equalTo: panel.topAnchor, constant: 22),
+            content.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 22),
+            content.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -22)
+        ])
+        if page == .appearance, let form = controls.first {
+            form.widthAnchor.constraint(equalTo: content.widthAnchor).isActive = true
+        }
+        let item = NSTabViewItem(identifier: page.rawValue)
+        item.label = page.title
+        item.view = panel
+        pages.addTabViewItem(item)
+    }
 
-    func open() {
+    private func detail(_ text: String) -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.textColor = .secondaryLabelColor
+        return label
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { Page.allCases.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let page = Page.allCases[row]
+        let label = NSTextField(labelWithString: page.title)
+        label.lineBreakMode = .byTruncatingTail
+        let image = NSImage(systemSymbolName: page.symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .medium))
+        let icon = NSImageView(image: image ?? NSImage())
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        let rowView = NSStackView(views: [icon, label])
+        rowView.alignment = .centerY
+        rowView.spacing = 7
+        rowView.edgeInsets = NSEdgeInsets(top: 0, left: 7, bottom: 0, right: 4)
+        return rowView
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        guard let page = Page(rawValue: sidebar.selectedRow) else { return }
+        wells.forEach { $0.deactivate() }
+        pages.selectTabViewItem(at: page.rawValue)
+        refreshPreferences()
+    }
+
+    func open(_ page: Page? = nil) {
         if window?.isVisible != true { loadAppliedSettings() }
+        if let page { sidebar.selectRowIndexes(IndexSet(integer: page.rawValue), byExtendingSelection: false) }
+        refreshPreferences()
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    private func refreshPreferences() {
+        closeTab.state = DocumentWindow.redButtonQuits ? .off : .on
+        history.state = VersionHistory.shared.recordingEnabled ? .on : .off
+        updateLineNumbersControl()
+    }
+
+    @objc private func changeCloseButton() {
+        UserDefaults.standard.set(closeTab.state == .on, forKey: "RedButtonClosesTab")
+    }
+
+    @objc private func changeHistory() {
+        VersionHistory.shared.recordingEnabled = history.state == .on
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -317,8 +472,6 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate {
     private func updateWindowBackground() {
         guard let window else { return }
         window.appearance = ThemeConfiguration.savedAppearance.name.flatMap(NSAppearance.init(named:))
-        window.backgroundColor = ThemePalette.current(for: window.effectiveAppearance).start
-        window.contentView?.needsDisplay = true
     }
 
     private func row(_ title: String, _ control: NSView) -> NSStackView {
@@ -383,6 +536,14 @@ final class ThemeSettings: NSWindowController, NSWindowDelegate {
     private func updateSample() {
         sample.palette = draft[dark: dark]
         apply.isEnabled = draft != applied
+    }
+
+    @objc private func changeLineNumbers() {
+        SourceLineNumbersPreference.set(lineNumbers.state == .on)
+    }
+
+    @objc private func updateLineNumbersControl() {
+        lineNumbers.state = SourceLineNumbersPreference.enabled ? .on : .off
     }
 
     @objc private func cancelChanges() { close() }

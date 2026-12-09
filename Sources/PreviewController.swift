@@ -39,8 +39,10 @@ struct PreviewAnchor {
 }
 
 final class PreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    private let page = Bundle.main.url(forResource: "Preview", withExtension: "html")
     private weak var document: TextDocument?
     private var ready = false
+    var isReady: Bool { ready }
     var onReady: (() -> Void)?
     var onActivateLine: ((Int, Int, CGFloat) -> Void)?
     var onToggleTask: ((Int) -> Void)?
@@ -54,7 +56,8 @@ final class PreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHa
         let view = DocumentPreview(frame: .zero, configuration: config)
         view.registerForDraggedTypes(view.registeredDraggedTypes + [.fileURL])
         view.navigationDelegate = self
-        if let page = Bundle.main.url(forResource: "Preview", withExtension: "html") {
+        // WebKit can load the bundled renderer and its assets. Document images use rw-image.
+        if let page {
             view.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
         }
         return view
@@ -69,6 +72,70 @@ final class PreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHa
         evaluate("updatePreview(text, markdown, anchor)", [
             "text": text, "markdown": markdown, "anchor": anchor?.arguments as Any? ?? NSNull()
         ])
+    }
+
+    @MainActor
+    func exportHTML(source: String) async throws -> String {
+        guard ready, let assets = Bundle.main.resourceURL else { throw CocoaError(.fileReadUnknown) }
+        let stage = try await webView.callAsyncJavaScript("""
+            updatePreview(source, true, currentAnchor);
+            await diagramQueue;
+            return {
+                body: content.innerHTML,
+                css: document.querySelector('style').textContent,
+                style: document.documentElement.style.cssText,
+                images: [...new Set([...content.querySelectorAll('img[src^="rw-image:"]')]
+                    .map(img => img.getAttribute('src')))]
+            };
+            """, arguments: ["source": source], in: nil, contentWorld: .page)
+        guard let snapshot = stage as? [String: Any], let addresses = snapshot["images"] as? [String] else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        var images: [String: String] = [:]
+        for address in addresses {
+            guard let url = URL(string: address), let file = localResource(url),
+                  let type = UTType(filenameExtension: file.pathExtension), type.conforms(to: .image),
+                  let mime = type.preferredMIMEType, let data = try? Data(contentsOf: file) else { continue }
+            images[address] = "data:" + mime + ";base64," + data.base64EncodedString()
+        }
+        let katex = assets.appendingPathComponent("Vendor/KaTeX")
+        var mathCSS = try String(contentsOf: katex.appendingPathComponent("katex.min.css"), encoding: .utf8)
+        let fonts = try FileManager.default.contentsOfDirectory(at: katex.appendingPathComponent("fonts"),
+                                                                 includingPropertiesForKeys: nil)
+        for font in fonts where font.pathExtension == "woff2" {
+            let data = try Data(contentsOf: font)
+            mathCSS = mathCSS.replacingOccurrences(of: "fonts/" + font.lastPathComponent,
+                                                   with: "data:font/woff2;base64," + data.base64EncodedString())
+        }
+        let value = try await webView.callAsyncJavaScript("""
+            const page = document.implementation.createHTMLDocument('Markdown');
+            const copy = page.createElement('main');
+            copy.id = 'document';
+            copy.innerHTML = snapshot.body;
+            for (const img of copy.querySelectorAll('img[src^="rw-image:"]')) {
+                const data = images[img.getAttribute('src')];
+                if (data) img.setAttribute('src', data);
+                else img.removeAttribute('src');
+            }
+            for (const link of copy.querySelectorAll('a[href]')) {
+                if (!/^(#|https?:|mailto:)/i.test(link.getAttribute('href'))) link.removeAttribute('href');
+            }
+            for (const control of copy.querySelectorAll('.column-resize')) control.remove();
+            for (const task of copy.querySelectorAll('input[type="checkbox"]')) task.disabled = true;
+            const encoding = page.createElement('meta');
+            encoding.setAttribute('charset', 'utf-8');
+            const policy = page.createElement('meta');
+            policy.httpEquiv = 'Content-Security-Policy';
+            policy.content = "default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:; base-uri 'none'";
+            const css = page.createElement('style');
+            css.textContent = mathCSS + '\\n' + snapshot.css;
+            page.head.append(encoding, policy, css);
+            page.documentElement.style.cssText = snapshot.style;
+            page.body.append(copy);
+            return '<!doctype html>\\n' + page.documentElement.outerHTML;
+            """, arguments: ["images": images, "mathCSS": mathCSS, "snapshot": snapshot], in: nil, contentWorld: .page)
+        guard let html = value as? String else { throw CocoaError(.fileWriteUnknown) }
+        return html
     }
 
     func align(_ anchor: PreviewAnchor) {
@@ -142,15 +209,17 @@ final class PreviewController: NSObject, WKNavigationDelegate, WKScriptMessageHa
         _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
-        guard action.navigationType == .linkActivated, let url = action.request.url else {
-            decisionHandler(.allow)
+        guard let url = action.request.url else {
+            decisionHandler(.cancel)
             return
         }
-        if url.isFileURL, url.path == webView.url?.path, url.fragment != nil {
+        if action.targetFrame?.isMainFrame == true, url.isFileURL,
+           (url.host ?? "").isEmpty, url.query == nil, url.path == page?.path {
             decisionHandler(.allow)
             return
         }
         decisionHandler(.cancel)
+        guard action.navigationType == .linkActivated else { return }
         if ["https", "http", "mailto"].contains(url.scheme ?? "") {
             NSWorkspace.shared.open(url)
         } else if url.scheme == "rw-image", let file = localResource(url) {

@@ -1,4 +1,5 @@
 import Foundation
+import JavaScriptCore
 
 private final class EditorToolsCheckDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldOpenUntitledFile(_ sender: NSApplication) -> Bool { false }
@@ -57,13 +58,15 @@ func runEditorToolsCheck() throws {
         }
         try "Updated".write(to: url, atomically: true, encoding: .utf8)
         document.checkForDiskChanges()
-        editor.insertText("!", replacementRange: NSRange(location: 7, length: 0))
-        document.autosave(withImplicitCancellability: false) { error in
-            guard error == nil, (try? String(contentsOf: url, encoding: .utf8)) == "Updated!" else {
-                finish("Autosave after reload failed: \(String(describing: error))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+            editor.insertText("!", replacementRange: NSRange(location: 7, length: 0))
+            document.autosave(withImplicitCancellability: false) { error in
+                guard error == nil, (try? String(contentsOf: url, encoding: .utf8)) == "Updated!" else {
+                    finish("Autosave after reload failed: \(String(describing: error))")
+                }
+                document.close()
+                do { try checkFindReplace() } catch { finish(error.localizedDescription) }
             }
-            document.close()
-            do { try checkFindReplace() } catch { finish(error.localizedDescription) }
         }
     }
 
@@ -343,13 +346,18 @@ func runEditorToolsCheck() throws {
                 guard base.text == sample else { finish("One undo must remove the entire template") }
 
                 controller.compareOpenDocuments()
-                guard let picker = parent.attachedSheet?.contentView,
-                      let third = views(NSButton.self, in: picker).first(where: { $0.title == "anticensority-revived-import.json" }),
-                      third.state == .off,
-                      let confirm = views(NSButton.self, in: picker).first(where: { $0.title == "Сравнить" }) else {
-                    finish("Compare must offer a checklist of the open tabs")
+                guard parent.attachedSheet == nil,
+                      let bar = views(TabComparisonBar.self, in: controller.view).first, !bar.isHidden,
+                      let second = views(NSButton.self, in: bar).first(where: { $0.title == "Same.md" }),
+                      let third = views(NSButton.self, in: bar).first(where: { $0.title == "anticensority-revived-import.json" }),
+                      second.state == .off, third.state == .off else {
+                    finish("Compare must offer an inline selection with the current tab as the base")
                 }
+                second.performClick(nil)
                 third.performClick(nil)
+                guard let confirm = views(NSButton.self, in: bar).first(where: { $0.title == "Сравнить (3)" }) else {
+                    finish("The action must show the number of selected documents")
+                }
                 confirm.performClick(nil)
                 DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) {
                     guard let comparison = parent.attachedSheet?.contentView else { finish("No comparison sheet") }
@@ -377,6 +385,7 @@ func runEditorToolsCheck() throws {
                         finish("Switching comparisons must retain the base and show unsaved edits")
                     }
                     if let sheet = parent.attachedSheet { parent.endSheet(sheet) }
+                    print("Inline tab comparison, three-file pair switching and unsaved content passed.")
                     do { try checkJSONTools() } catch { finish(error.localizedDescription) }
                 }
             }
@@ -386,6 +395,7 @@ func runEditorToolsCheck() throws {
 }
 
 func runChecks() throws {
+    try checkMarkdownSafety()
     let search = try DocumentSearch(#"id=(\d+)"#, regex: true, caseSensitive: false)
     let input = "🌿 ID=12 id=34"
     let firstMatch = NSRange(location: 3, length: 5)
@@ -407,14 +417,19 @@ func runChecks() throws {
     ))
     guard ProjectLinks.availableRelease(update, installed: "0.9.9"),
           !ProjectLinks.availableRelease(update, installed: "0.10.1"),
-          update.page.absoluteString == "https://github.com/darxfame/read.md-notepad/releases/tag/v0.10.0" else {
+          update.page.absoluteString == "https://github.com/darxfame/Prism/releases/tag/v0.10.0" else {
         throw CheckError.failed("Update checks must compare numeric versions and open the project release URL")
     }
     let sql = SQLWorkbench.run("CREATE TABLE sample(id INTEGER); INSERT INTO sample VALUES (42); SELECT id FROM sample;")
     let missingTable = SQLWorkbench.run("SELECT id FROM sample;")
     let invalidSQL = SQLWorkbench.run("SELECT FROM;")
     let forbiddenAttachment = SQLWorkbench.run("ATTACH DATABASE ':memory:' AS forbidden;")
-    guard sql.succeeded, sql.report.contains("42"), !missingTable.succeeded, !invalidSQL.succeeded, !forbiddenAttachment.succeeded else {
+    let forbiddenExtension = SQLWorkbench.run("SELECT load_extension('unavailable');")
+    let diskExport = SQLWorkbench.run("VACUUM INTO ':memory:';")
+    let limited = SQLWorkbench.run("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<60) SELECT i FROM n;")
+    guard sql.succeeded, sql.report.contains("42"), !missingTable.succeeded, !invalidSQL.succeeded,
+          !forbiddenAttachment.succeeded, !forbiddenExtension.succeeded, !diskExport.succeeded,
+          limited.succeeded, limited.report.contains("Показана часть результата.") else {
         throw CheckError.failed("SQL trials must report results and errors, use a fresh database and deny attachments")
     }
     let bracketFixtures = [
@@ -461,6 +476,18 @@ func runChecks() throws {
           formatted.contains("\r\n  \"a\": \"🙌\""),
           reformatted.formatted(pretty: false) == minified else {
         throw CheckError.failed("Formatting JSON must preserve duplicate keys, numeric spelling, escapes, order and line endings")
+    }
+    for (number, string) in zip(["-0", "1.2300", "2E+999", "9007199254740993123456789"],
+                                [#""\u0061""#, #""a\nb""#, #""\t\\\"""#, #""🙌""#]) {
+        let tokens = [#""z":"# + number, #""a":"# + string, #""z":null"#]
+        for order in [tokens, Array(tokens.reversed())] {
+            let compact = "{" + order.joined(separator: ",") + "}"
+            let source = try JSONDocument("{\n " + order.joined(separator: ",\n ") + "\n}")
+            let pretty = try JSONDocument(source.formatted(pretty: true, newline: "\r\n"))
+            guard pretty.formatted(pretty: false) == compact else {
+                throw CheckError.failed("JSON format/minify must round-trip ordered tokens")
+            }
+        }
     }
     let invalidJSON = "{\r\n\"🙌\": [1,]\r\n}"
     do {
@@ -623,9 +650,34 @@ func runChecks() throws {
     guard try history.versions(for: markdown, now: now).map(\.text) == ["version two", "version one"] else {
         throw CheckError.failed("Version history must deduplicate identical saves and expire old snapshots")
     }
+    let suite = "PrismChecks." + UUID().uuidString
+    let historyPrefs = UserDefaults(suiteName: suite)!
+    defer { historyPrefs.removePersistentDomain(forName: suite) }
+    let boundedHistory = VersionHistory(root: temporary.appendingPathComponent("bounded"), defaults: historyPrefs)
+    for version in 0..<14 {
+        try boundedHistory.record("version \(version)", for: markdown, now: now.addingTimeInterval(Double(version)))
+    }
+    boundedHistory.recordingEnabled = false
+    try boundedHistory.record("globally disabled", for: markdown, now: now)
+    boundedHistory.recordingEnabled = true
+    boundedHistory.toggleExclusion(markdown)
+    try boundedHistory.record("file excluded", for: markdown, now: now)
+    boundedHistory.toggleExclusion(markdown)
+    try boundedHistory.record(String(repeating: "x", count: 4 * 1024 * 1024 + 1), for: markdown, now: now)
+    guard try boundedHistory.versions(for: markdown, now: now).map(\.text) == (2..<14).reversed().map({ "version \($0)" }) else {
+        throw CheckError.failed("History must cap snapshots, respect exclusions and skip oversized text")
+    }
 
     try "!include participant.puml\n".write(to: diagrams.appendingPathComponent("include.puml"), atomically: true, encoding: .utf8)
     try "participant NestedInclude\n".write(to: diagrams.appendingPathComponent("participant.puml"), atomically: true, encoding: .utf8)
+    let outside = temporary.appendingPathComponent("outside.puml")
+    try "participant Outside\n".write(to: outside, atomically: true, encoding: .utf8)
+    try FileManager.default.createSymbolicLink(at: project.appendingPathComponent("linked.puml"), withDestinationURL: outside)
+    for directive in ["!include ../outside.puml", "!include linked.puml", "!includeurl https://example.invalid", "!import archive.zip"] {
+        guard (try? PlantUML.expandIncludes(directive, document: markdown)) == nil else {
+            throw CheckError.failed("PlantUML accepted a forbidden include or import")
+        }
+    }
     let svg = try PlantUML.svg("!include diagrams/include.puml\nNestedInclude -> Bob: Local include", document: markdown)
     guard String(decoding: svg, as: UTF8.self).contains("Local include") else {
         throw CheckError.failed("PlantUML did not render the nested local include")
@@ -633,11 +685,62 @@ func runChecks() throws {
     print("Document encoding, external edit protection, 24-hour history and bundled PlantUML with nested local includes passed.")
 }
 
+private func checkMarkdownSafety() throws {
+    let resources = Bundle.main.resourceURL!
+    guard let context = JSContext() else { throw CheckError.failed("JavaScriptCore unavailable") }
+    context.evaluateScript("""
+        var window = this;
+        var document = {querySelector: () => ({addEventListener() {}})};
+        window.addEventListener = () => {};
+        window.matchMedia = () => ({addEventListener() {}});
+        """)
+    for script in ["Vendor/markdown-it.min.js", "Vendor/markdown-it-footnote.min.js", "Preview.js"] {
+        let url = resources.appendingPathComponent(script)
+        context.evaluateScript(try String(contentsOf: url, encoding: .utf8), withSourceURL: url)
+        if let error = context.exception { throw CheckError.failed(error.toString()) }
+    }
+    let output = context.evaluateScript("""
+        markdownRenderer.render('<script>plain text</script>\\n\\n[label](javascript:void(0))')
+        """)?.toString() ?? ""
+    guard output.contains("&lt;script&gt;"), !output.contains("<script"), !output.contains("<a ") else {
+        throw CheckError.failed("Preview must escape script tags and reject javascript links")
+    }
+}
+
 private enum CheckError: Error {
     case failed(String)
 }
 
 import AppKit
+
+func runCheckCommand() throws {
+    switch CommandLine.arguments.dropFirst().first {
+    case "--check-preview": runPreviewCheck()
+    case "--check-document": try runDocumentCheck()
+    case "--check-editor-tools": try runEditorToolsCheck()
+    case "--benchmark":
+        guard CommandLine.arguments.count == 3 else { throw CheckError.failed("Expected a JSON benchmark path") }
+        try measureJSON(at: URL(fileURLWithPath: CommandLine.arguments[2]))
+    default: try runChecks()
+    }
+}
+
+private func measureJSON(at url: URL) throws {
+    let started = ProcessInfo.processInfo.systemUptime
+    let bytes = try Data(contentsOf: url)
+    let file = try TextFile(data: bytes)
+    let opened = ProcessInfo.processInfo.systemUptime
+    let tree = try JSONDocument(file.text)
+    let count = tree.children(of: 0).count
+    let parsed = ProcessInfo.processInfo.systemUptime
+    let openTime = opened - started
+    let parseTime = parsed - opened
+    print(String(format: "JSON %.1f MB, decode %.2f s, parse and index %.2f s, %d items",
+                 Double(bytes.count) / 1_000_000, openTime, parseTime, count))
+    guard count == 50_000, openTime < 5, parseTime < 12 else {
+        throw CheckError.failed("The 50 MB JSON benchmark exceeded its decoding or parsing budget")
+    }
+}
 import WebKit
 
 func runPreviewCheck() {
@@ -759,15 +862,45 @@ private final class PreviewCheck: NSObject, WKNavigationDelegate {
             if (missing.length) {
                 throw new Error('Missing output: ' + missing.join(', ') + ' ' + document.querySelector('.diagram-error')?.textContent);
             }
-            return readings;
+            const blocked = new Promise((resolve, reject) => {
+                document.addEventListener('securitypolicyviolation', event => {
+                    if (event.effectiveDirective === 'connect-src') resolve(true);
+                }, {once: true});
+                setTimeout(() => reject(new Error('Preview CSP did not block a fetch.')), 1000);
+            });
+            await Promise.all([blocked, fetch('data:text/plain,probe').then(
+                () => { throw new Error('The preview allowed a fetch.'); },
+                () => {}
+            )]);
+            const largeMarkdown = 'Строка для проверки прокрутки.\\n\\n'.repeat(5000);
+            const started = performance.now();
+            updatePreview(largeMarkdown, true, null);
+            const scrollHeight = document.scrollingElement.scrollHeight;
+            const renderMS = performance.now() - started;
+            const frameTimes = [];
+            let previous = await new Promise(resolve => requestAnimationFrame(resolve));
+            for (let frame = 1; frame <= 30; frame++) {
+                window.scrollTo(0, scrollHeight * frame / 30);
+                const timestamp = await new Promise(resolve => requestAnimationFrame(resolve));
+                frameTimes.push(timestamp - previous);
+                previous = timestamp;
+            }
+            frameTimes.sort((first, second) => first - second);
+            return {readings, renderMS, frameP90: frameTimes[26]};
         })();
         """
         webView.callAsyncJavaScript(script, arguments: ["text": fixture, "extensions": extensions], in: nil, in: .page) { result in
             switch result {
             case let .success(value):
-                guard let readings = value as? [[String: Any]], readings.count == 3 else {
+                guard let metrics = value as? [String: Any],
+                      let readings = metrics["readings"] as? [[String: Any]], readings.count == 3,
+                      let render = metrics["renderMS"] as? Double, let frame = metrics["frameP90"] as? Double else {
                     self.fail("Could not measure preview: \(value)")
                 }
+                guard render < 2500, frame < 50 else {
+                    self.fail("10,000-line preview exceeded its budget: render \(render) ms, frame p90 \(frame) ms")
+                }
+                print("10,000-line Markdown preview: render \(render) ms, frame p90 \(frame) ms")
                 for reading in readings {
                     guard let actual = reading["actual"] as? Double,
                           let expected = reading["expected"] as? Double,
@@ -903,19 +1036,28 @@ func runDocumentCheck() throws {
                   ShortcutHelp.keys(for: help) == "⌘/" else {
                 finish("Missing keyboard-shortcut help menu")
             }
+            let commands = NSApp.mainMenu?.items.compactMap(\.submenu).flatMap(\.items) ?? []
+            let shortcuts = commands.filter { !$0.keyEquivalent.isEmpty }.map(ShortcutHelp.keys(for:))
+            guard Set(shortcuts).count == shortcuts.count else {
+                finish("Two application menu actions share a keyboard shortcut")
+            }
+            for item in window.toolbar?.items ?? [] {
+                guard let button = item.view as? NSButton, button.image != nil else { continue }
+                guard button.accessibilityLabel()?.isEmpty == false else {
+                    finish("Missing accessibility label for \(item.label)")
+                }
+            }
             guard window.toolbar?.items.contains(where: {
-                $0.label == "Цвета" && $0.action == #selector(ApplicationDelegate.openSettings)
+                $0.label == "Настройки" && $0.action == #selector(ApplicationDelegate.openSettings)
             }) == true else {
                 finish("Missing permanent appearance settings control")
             }
-            let outlineButtons = window.titlebarAccessoryViewControllers
-                .filter({ $0.layoutAttribute == .left })
-                .compactMap { subview(of: NSButton.self, in: $0.view) }
+            let outlineButtons = window.toolbar?.items.compactMap { $0.view as? NSButton } ?? []
             guard let sidebarButton = outlineButtons.first(where: { $0.accessibilityLabel() == "Оглавление" }),
                   sidebarButton.title.isEmpty,
                   sidebarButton.toolTip == "Оглавление (⌘⇧O)",
                   sidebarButton.action == #selector(EditorController.showOutline) else {
-                finish("Outline must be an icon with a tooltip and direct action in the left title bar: \(outlineButtons.map { [$0.title, $0.toolTip ?? "", $0.accessibilityLabel() ?? ""] })")
+                finish("Outline must be an icon with a tooltip in the toolbar")
             }
             let originalFrame = window.frame
             let top = close.convert(close.bounds, to: nil).midY
@@ -938,9 +1080,8 @@ func runDocumentCheck() throws {
                 finish("Second double-click did not restore the window size")
             }
             window.makeKeyAndOrderFront(nil)
-            let windowActions = window.titlebarAccessoryViewControllers.compactMap {
-                subview(of: NSButton.self, in: $0.view, matching: { $0.accessibilityLabel() == "Управление окном" })
-            }
+            let windowActions = window.toolbar?.items.compactMap { $0.view as? NSButton }
+                .filter { $0.accessibilityLabel() == "Управление окном" } ?? []
             guard windowActions.count == 1,
                   NSApp.windowsMenu?.items.contains(where: { $0.title == "Развернуть или восстановить" }) == true,
                   let zoom = window.windowActionsMenu().items.first(where: { $0.title == "Развернуть или восстановить" }),
@@ -995,7 +1136,7 @@ func runDocumentCheck() throws {
                     finish("Top hover did not reveal direct commands without moving the editor")
                 }
                 let buttons = window.toolbar?.items.compactMap { $0.view as? NSButton } ?? []
-                guard buttons.count == 6,
+                guard buttons.count >= 6,
                       buttons.allSatisfy({ $0.title.isEmpty && $0.image != nil && $0.toolTip?.isEmpty == false }),
                       (0..<directModes.segmentCount).allSatisfy({
                         directModes.label(forSegment: $0)?.isEmpty != false
@@ -1105,6 +1246,40 @@ func runDocumentCheck() throws {
                                     guard accepted, tabGroup.windows.count == openTabs, tabGroup.selectedWindow === tab else {
                                         finish("Preview drop was not routed to the existing tab")
                                     }
+                                    guard let nativeTab = tab as? DocumentWindow,
+                                          let group = nativeTab.accessibilityChildren()?.compactMap({ $0 as? NSAccessibilityProtocol })
+                                            .first(where: { $0.accessibilityRole() == .tabGroup }),
+                                          let otherButton = group.accessibilityChildren()?.compactMap({ $0 as? NSAccessibilityProtocol })
+                                            .first(where: { $0.accessibilityRole() == .radioButton && $0.accessibilityTitle() == window.title }) else {
+                                        finish("Missing accessible AppKit tab for modifier-click checks")
+                                    }
+                                    let tabFrame = otherButton.accessibilityFrame()
+                                    let location = nativeTab.convertPoint(fromScreen: NSPoint(x: tabFrame.midX, y: tabFrame.midY))
+                                    for modifier in [NSEvent.ModifierFlags.shift, .command] {
+                                        if modifier == .command { TabComparison.shared.clear() }
+                                        let event = NSEvent.mouseEvent(
+                                            with: .leftMouseDown, location: location, modifierFlags: modifier,
+                                            timestamp: 0, windowNumber: nativeTab.windowNumber,
+                                            context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                                        )!
+                                        nativeTab.sendEvent(event)
+                                        guard TabComparison.shared.selection.chosen == [ObjectIdentifier(next!), ObjectIdentifier(doc)],
+                                              tabGroup.selectedWindow === nativeTab else {
+                                            finish("Modifier-click must select native tabs without changing the active document")
+                                        }
+                                    }
+                                    let contextEvent = NSEvent.mouseEvent(
+                                        with: .rightMouseDown, location: location, modifierFlags: [],
+                                        timestamp: 0, windowNumber: nativeTab.windowNumber,
+                                        context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+                                    )!
+                                    guard let (menu, _) = nativeTab.comparisonMenu(for: contextEvent),
+                                          menu.items.contains(where: { $0.title == "Добавить к Diff" }),
+                                          menu.items.contains(where: { $0.title.hasPrefix("Сравнить с «") }),
+                                          menu.items.filter({ !$0.isSeparatorItem }).count > 2 else {
+                                        finish("The native tab context menu must keep its window commands and offer comparison")
+                                    }
+                                    TabComparison.shared.clear()
                                     let expectedHeight = 250.0
                                     tab.contentViewController?.view.layoutSubtreeIfNeeded()
                                     guard let secondEditor = tab.contentViewController as? EditorController,
@@ -1134,7 +1309,7 @@ func runDocumentCheck() throws {
                                     }
                                     secondEditor.setLayout(0)
                                     let settings = ThemeSettings()
-                                    settings.open()
+                                    settings.open(.appearance)
                                     guard let settingsView = settings.window?.contentView,
                                           let mode = subview(of: NSSegmentedControl.self, in: settingsView, matching: {
                                               $0.accessibilityLabel() == "Тема приложения"

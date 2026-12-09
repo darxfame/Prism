@@ -1,6 +1,7 @@
 "use strict";
 
 const markdownRenderer = window.markdownit({
+    // Render raw HTML as text. Keep markdown-it's URL validation for links.
     html: false,
     linkify: true,
     highlight(code, language) {

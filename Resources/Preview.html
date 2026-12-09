@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="color-scheme" content="light dark">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src rw-image: data:">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src rw-image: data:; base-uri 'none'; form-action 'none'">
   <title>Предпросмотр Markdown</title>
   <link rel="stylesheet" href="Vendor/KaTeX/katex.min.css">
   <style>
@@ -88,6 +88,11 @@
       box-shadow: 0 0 0 1px color-mix(in srgb, var(--marker) 30%, transparent);
     }
     #cursor[data-block] { width: 3px; border-radius: 2px; }
+    @media print {
+      #cursor, #leading, #trailing, .column-resize { display: none !important; }
+      .table-scroll { overflow: visible; }
+      body { color: black; background: white; }
+    }
   </style>
   <script defer src="Vendor/markdown-it.min.js"></script>
   <script defer src="Vendor/markdown-it-footnote.min.js"></script>

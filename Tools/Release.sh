@@ -13,10 +13,17 @@ fi
 
 arch="$(uname -m)"
 build_dir=".build/release-$arch"
-app="$build_dir/Prism.app"
 archive="$build_dir/Prism-macOS-$arch.zip"
 
-make check BUILD_DIR="$build_dir" ARCH="$arch"
+source Tools/vendor-versions.env
+release_build="$build_dir/Temurin-$TEMURIN_VERSION"
+java_home="$(Tools/update-vendor.sh jdk "$build_dir/Temurin")"
+make check BUILD_DIR="$release_build" ARCH="$arch" JAVA_HOME="$java_home"
+mkdir -p "$build_dir"
+stage="$(mktemp -d "$build_dir/stage.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+app="$stage/Prism.app"
+ditto "$release_build/Prism.app" "$app"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${PRISM_BUILD_NUMBER:-1}" "$app/Contents/Info.plist"
 
@@ -34,9 +41,13 @@ while IFS= read -r -d '' component; do
         fi
     fi
 done < <(find "$java" -type f -print0)
+"${sign[@]}" "$app/Contents/MacOS/PrismClassicPluginHost"
 "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"
-"$app/Contents/MacOS/ReadWrite" --check
+printf '@startuml\nAlice -> Bob: Prism release check\n@enduml\n' |
+    "$java/bin/java" -Djava.awt.headless=true -DPLANTUML_SECURITY_PROFILE=SANDBOX \
+        -jar "$app/Contents/Resources/Vendor/plantuml-lgpl.jar" -pipe -tsvg -failfast2 > "$stage/smoke.svg"
+grep -Fq 'Prism release check' "$stage/smoke.svg"
 
 notary=(xcrun notarytool submit)
 if [[ -n "${PRISM_NOTARY_PROFILE:-}" ]]; then
@@ -44,10 +55,14 @@ if [[ -n "${PRISM_NOTARY_PROFILE:-}" ]]; then
 else
     notary+=(--key "$PRISM_NOTARY_KEY" --key-id "$PRISM_NOTARY_KEY_ID" --issuer "$PRISM_NOTARY_ISSUER")
 fi
-submission="$build_dir/Prism-notary-submission.zip"
+submission="$stage/Prism-notary-submission.zip"
 ditto -c -k --keepParent "$app" "$submission"
 "${notary[@]}" "$submission" --wait
 xcrun stapler staple "$app"
+xcrun stapler validate "$app"
 /usr/sbin/spctl --assess --type execute --verbose=2 "$app"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$archive"
-unzip -tq "$archive"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/${archive##*/}"
+unzip -tq "$stage/${archive##*/}"
+(cd "$stage" && shasum -a 256 "${archive##*/}" > "${archive##*/}.sha256")
+mv "$stage/${archive##*/}" "$archive"
+mv "$stage/${archive##*/}.sha256" "$archive.sha256"

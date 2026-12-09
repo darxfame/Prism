@@ -75,6 +75,21 @@
             <key>NSDocumentClass</key>
             <string>TextDocument</string>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Hex Bytes</string>
+            <key>CFBundleTypeRole</key><string>Editor</string>
+            <key>LSHandlerRank</key><string>None</string>
+            <key>LSItemContentTypes</key><array><string>local.readwrite.hex-bytes</string></array>
+            <key>NSDocumentClass</key><string>PrismHexDocument</string>
+        </dict>
+    </array>
+    <key>UTExportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>local.readwrite.hex-bytes</string>
+            <key>UTTypeDescription</key><string>Hex Bytes</string>
+            <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+        </dict>
     </array>
     <key>UTImportedTypeDeclarations</key>
     <array>

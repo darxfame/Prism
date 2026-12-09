@@ -9,14 +9,41 @@ struct DocumentVersion: Codable {
 final class VersionHistory {
     static let shared = VersionHistory(
         root: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Read & Write/History", isDirectory: true)
+            .appendingPathComponent("Read & Write/History", isDirectory: true),
+        defaults: .standard
     )
 
     private let root: URL
     private let files = FileManager.default
     private let lifetime: TimeInterval = 24 * 60 * 60
+    private let defaults: UserDefaults?
+    private let fileBudget = 32 * 1024 * 1024
+    private let snapshotLimit = 12
 
-    init(root: URL) { self.root = root }
+    init(root: URL, defaults: UserDefaults? = nil) {
+        self.root = root
+        self.defaults = defaults
+    }
+
+    var recordingEnabled: Bool {
+        get { defaults?.bool(forKey: "VersionHistoryDisabled") != true }
+        set { defaults?.set(!newValue, forKey: "VersionHistoryDisabled") }
+    }
+
+    func isExcluded(_ file: URL) -> Bool {
+        excludedFiles.contains(folder(for: file).lastPathComponent)
+    }
+
+    func toggleExclusion(_ file: URL) {
+        let key = folder(for: file).lastPathComponent
+        var excluded = excludedFiles
+        if !excluded.insert(key).inserted { excluded.remove(key) }
+        defaults?.set(excluded.sorted(), forKey: "VersionHistoryExcludedFiles")
+    }
+
+    private var excludedFiles: Set<String> {
+        Set(defaults?.stringArray(forKey: "VersionHistoryExcludedFiles") ?? [])
+    }
 
     func versions(for file: URL, now: Date = Date()) throws -> [DocumentVersion] {
         let folder = self.folder(for: file)
@@ -26,6 +53,7 @@ final class VersionHistory {
     }
 
     func record(_ text: String, for file: URL, now: Date = Date()) throws {
+        guard recordingEnabled, !isExcluded(file), text.utf8.count <= 4 * 1024 * 1024 else { return }
         let folder = self.folder(for: file)
         let snapshots = try versionFiles(in: folder, now: now)
         if let latestMillis = snapshots.compactMap(timestamp).max() {
@@ -38,12 +66,29 @@ final class VersionHistory {
         let millis = Int64(now.timeIntervalSince1970 * 1000)
         let snapshot = folder.appendingPathComponent("\(millis)-\(UUID().uuidString).json")
         try JSONEncoder().encode(DocumentVersion(date: now, text: text)).write(to: snapshot, options: .atomic)
+        try enforceBudget([snapshot] + snapshots.sorted { $0.lastPathComponent > $1.lastPathComponent })
     }
 
     func purge(now: Date = Date()) {
         for folder in (try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
-            if let remaining = try? versionFiles(in: folder, now: now), remaining.isEmpty {
-                try? files.removeItem(at: folder)
+            if let remaining = try? versionFiles(in: folder, now: now) {
+                if remaining.isEmpty {
+                    try? files.removeItem(at: folder)
+                } else {
+                    try? enforceBudget(remaining.sorted { $0.lastPathComponent > $1.lastPathComponent })
+                }
+            }
+        }
+    }
+
+    private func enforceBudget(_ newestFirst: [URL]) throws {
+        var remaining = fileBudget
+        for (index, snapshot) in newestFirst.enumerated() {
+            let size = try snapshot.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? fileBudget
+            if index >= snapshotLimit || size > remaining {
+                try files.removeItem(at: snapshot)
+            } else {
+                remaining -= size
             }
         }
     }
@@ -159,7 +204,7 @@ final class HistoryWindow: NSWindowController {
                 text.isSelectable = true
                 text.textContainerInset = NSSize(width: 12, height: 10)
                 if !documents.isEmpty {
-                    scroll.verticalRulerView = DiffLineNumbers(scrollView: scroll, client: text)
+                    scroll.verticalRulerView = EditorLineNumbers(scrollView: scroll, client: text)
                     scroll.hasVerticalRuler = true
                     scroll.rulersVisible = true
                     scroll.contentView.postsBoundsChangedNotifications = true
@@ -359,7 +404,7 @@ final class HistoryWindow: NSWindowController {
                               range: NSRange(location: start, length: end - start))
         }
         (scroll.documentView as? NSTextView)?.textStorage?.setAttributedString(text)
-        (scroll.verticalRulerView as? DiffLineNumbers)?.lines = lines
+        (scroll.verticalRulerView as? EditorLineNumbers)?.lines = lines
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
     }
@@ -402,8 +447,37 @@ final class HistoryWindow: NSWindowController {
     }
 }
 
-private final class DiffLineNumbers: NSRulerView {
+final class EditorLineNumbers: NSRulerView {
     var lines = LineIndex("") { didSet { needsDisplay = true } }
+
+    var showsNumbers = true {
+        didSet {
+            if oldValue != showsNumbers { updateGutterWidth(); needsDisplay = true }
+        }
+    }
+    var markedOffsets: Set<Int> = [] { didSet { if oldValue != markedOffsets { needsDisplay = true } } }
+
+    var foldMarkers: [Int: Bool] = [:] {
+        didSet {
+            if oldValue.isEmpty != foldMarkers.isEmpty { updateGutterWidth() }
+            if oldValue != foldMarkers { needsDisplay = true }
+        }
+    }
+    var onFold: ((Int) -> Void)?
+    private var foldRows: [(rect: NSRect, header: Int)] = []
+
+    private func updateGutterWidth() {
+        ruleThickness = (showsNumbers ? 48 : 16) + (foldMarkers.isEmpty ? 0 : 13)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let position = convert(event.locationInWindow, from: nil)
+        if let target = foldRows.first(where: { $0.rect.contains(position) }), let onFold {
+            onFold(target.header)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
 
     init(scrollView: NSScrollView, client: NSTextView) {
         super.init(scrollView: scrollView, orientation: .verticalRuler)
@@ -411,9 +485,10 @@ private final class DiffLineNumbers: NSRulerView {
         ruleThickness = 42
     }
 
-    required init(coder: NSCoder) { fatalError("DiffLineNumbers is created programmatically") }
+    required init(coder: NSCoder) { fatalError("EditorLineNumbers is created programmatically") }
 
     override func drawHashMarksAndLabels(in rect: NSRect) {
+        foldRows.removeAll(keepingCapacity: true)
         guard let text = clientView as? NSTextView, let layout = text.layoutManager,
               let container = text.textContainer else { return }
         let origin = text.textContainerOrigin
@@ -423,12 +498,39 @@ private final class DiffLineNumbers: NSRulerView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor
         ]
         func draw(_ line: Int, at row: NSRect) {
-            let label = String(line + 1) as NSString
-            let size = label.size(withAttributes: attributes)
+            guard row.height > 0 else { return }
             let midpoint = convert(NSPoint(x: origin.x, y: origin.y + row.midY), from: text).y
-            label.draw(at: NSPoint(x: ruleThickness - size.width - 6, y: midpoint - size.height / 2), withAttributes: attributes)
+            let header = lines.starts[line]
+            let markerColumn: CGFloat = foldMarkers.isEmpty ? 4 : 17
+            if let collapsed = foldMarkers[header] {
+                foldRows.append((NSRect(x: 0, y: midpoint - row.height / 2, width: 14, height: row.height), header))
+                let triangle = NSBezierPath()
+                if collapsed {
+                    triangle.move(to: NSPoint(x: 4, y: midpoint - 3))
+                    triangle.line(to: NSPoint(x: 10, y: midpoint))
+                    triangle.line(to: NSPoint(x: 4, y: midpoint + 3))
+                } else {
+                    let top = midpoint + (isFlipped ? -2 : 2)
+                    triangle.move(to: NSPoint(x: 3, y: top))
+                    triangle.line(to: NSPoint(x: 10, y: top))
+                    triangle.line(to: NSPoint(x: 6.5, y: midpoint + (isFlipped ? 3 : -3)))
+                }
+                triangle.close()
+                NSColor.secondaryLabelColor.setFill()
+                triangle.fill()
+            }
+            if markedOffsets.contains(header) {
+                NSColor.controlAccentColor.setFill()
+                NSBezierPath(ovalIn: NSRect(x: markerColumn, y: midpoint - 3.5, width: 7, height: 7)).fill()
+            }
+            if showsNumbers {
+                let label = String(line + 1) as NSString
+                let size = label.size(withAttributes: attributes)
+                label.draw(at: NSPoint(x: ruleThickness - size.width - 6, y: midpoint - size.height / 2), withAttributes: attributes)
+            }
         }
         layout.enumerateLineFragments(forGlyphRange: glyphs) { row, _, _, range, _ in
+            guard row.height > 0, range.length > 0 else { return }
             let character = layout.characterIndexForGlyph(at: range.location)
             let line = self.lines.line(containing: character)
             if self.lines.starts[line] == character { draw(line, at: row) }

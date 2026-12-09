@@ -1,8 +1,8 @@
 import AppKit
 
 enum ProjectLinks {
-    static let repository = URL(string: "https://github.com/darxfame/read.md-notepad")!
-    private static let latestAPI = URL(string: "https://api.github.com/repos/darxfame/read.md-notepad/releases/latest")!
+    static let repository = URL(string: "https://github.com/darxfame/Prism")!
+    private static let latestAPI = URL(string: "https://api.github.com/repos/darxfame/Prism/releases/latest")!
 
     struct Release: Decodable {
         let tag_name: String

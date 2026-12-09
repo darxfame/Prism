@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "prism.example.uppercase",
+  "name": "Преобразование выделения",
+  "commands": [
+    {
+      "title": "Убрать внешние пробелы и сделать заглавными",
+      "scope": "selection",
+      "steps": [
+        {"operation": "trim"},
+        {"operation": "uppercase"}
+      ]
+    }
+  ]
+}

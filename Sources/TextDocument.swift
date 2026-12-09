@@ -2,6 +2,30 @@ import AppKit
 import Darwin
 
 final class TextDocumentController: NSDocumentController {
+    private var closedFiles: [URL] = []
+
+    var recentlyClosedFile: URL? {
+        closedFiles.first { document(for: $0) == nil && FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    override func removeDocument(_ document: NSDocument) {
+        if document is TextDocument, documents.contains(where: { $0 === document }),
+           let url = document.fileURL?.standardizedFileURL, url.isFileURL {
+            closedFiles.removeAll { $0 == url }
+            closedFiles.insert(url, at: 0)
+            if closedFiles.count > 20 { closedFiles.removeLast() }
+        }
+        super.removeDocument(document)
+    }
+
+    func reopenClosedFile() {
+        guard let url = recentlyClosedFile else { return }
+        openDocument(withContentsOf: url, display: true) { [weak self] document, _, error in
+            if document != nil { self?.closedFiles.removeAll { $0 == url } }
+            else if let error { NSApp.presentError(error) }
+        }
+    }
+
     override func typeForContents(of url: URL) throws -> String {
         guard try url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
             throw CocoaError(.fileReadUnsupportedScheme, userInfo: [NSURLErrorKey: url])
@@ -19,6 +43,45 @@ final class TextDocumentController: NSDocumentController {
     }
 }
 
+enum EditorEncoding: String, CaseIterable {
+    case utf8, utf8BOM, utf16LE, utf16BE, windows1251
+
+    var name: String {
+        switch self {
+        case .utf8: return "UTF-8"
+        case .utf8BOM: return "UTF-8 BOM"
+        case .utf16LE: return "UTF-16 LE"
+        case .utf16BE: return "UTF-16 BE"
+        case .windows1251: return "Windows-1251"
+        }
+    }
+
+    var encoding: String.Encoding {
+        switch self {
+        case .utf8, .utf8BOM: return .utf8
+        case .utf16LE: return .utf16LittleEndian
+        case .utf16BE: return .utf16BigEndian
+        case .windows1251: return .windowsCP1251
+        }
+    }
+
+    func encode(_ text: String) throws -> Data {
+        guard let data = text.data(using: encoding, allowLossyConversion: false) else {
+            throw CocoaError(.fileWriteInapplicableStringEncoding, userInfo: [
+                NSLocalizedDescriptionKey: "Текст нельзя сохранить в кодировке «\(name)» без потери символов."
+            ])
+        }
+        let prefix: Data
+        switch self {
+        case .utf8BOM: prefix = Data([0xEF, 0xBB, 0xBF])
+        case .utf16LE: prefix = Data([0xFF, 0xFE])
+        case .utf16BE: prefix = Data([0xFE, 0xFF])
+        default: prefix = Data()
+        }
+        return prefix + data
+    }
+}
+
 struct TextFile {
     var text = ""
     var encoding = String.Encoding.utf8
@@ -26,7 +89,7 @@ struct TextFile {
 
     init() {}
 
-    init(data: Data) throws {
+    init(data: Data, readingAs requested: EditorEncoding? = nil) throws {
         let signatures: [(Data, String.Encoding)] = [
             (Data([0x00, 0x00, 0xFE, 0xFF]), .utf32BigEndian),
             (Data([0xFF, 0xFE, 0x00, 0x00]), .utf32LittleEndian),
@@ -37,6 +100,12 @@ struct TextFile {
         if let (bytes, format) = signatures.first(where: { data.starts(with: $0.0) }) {
             prefix = bytes
             encoding = format
+        }
+        if let requested {
+            guard prefix.isEmpty || encoding == requested.encoding else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            encoding = requested.encoding
         }
         guard let decoded = String(data: data.dropFirst(prefix.count), encoding: encoding),
               !decoded.unicodeScalars.contains(where: { $0.value < 32 && !(9...13).contains($0.value) && $0.value != 27 }) else {
@@ -83,12 +152,24 @@ final class TextDocument: NSDocument {
     }
 
     private var contents = TextFile()
+    private var explicitEncoding: EditorEncoding?
     private var savedBytes: Data?
     private var diskStamp: DiskStamp?
+    private var reportedConflict: DiskStamp?
     private weak var editor: EditorController?
     private weak var windowToJoin: NSWindow?
 
     var text: String { contents.text }
+    var encodingLabel: String {
+        switch contents.encoding {
+        case .utf8: return contents.prefix.isEmpty ? "UTF-8" : "UTF-8 BOM"
+        case .utf16LittleEndian: return "UTF-16 LE"
+        case .utf16BigEndian: return "UTF-16 BE"
+        case .utf32LittleEndian: return "UTF-32 LE"
+        case .utf32BigEndian: return "UTF-32 BE"
+        default: return String.localizedName(of: contents.encoding)
+        }
+    }
     var fileExtension: String { fileURL?.pathExtension.lowercased() ?? "" }
     var isJSONRPC: Bool { ["jsonrpc", "json-rpc"].contains(fileExtension) }
     var isJSON: Bool { fileExtension == "json" || isJSONRPC }
@@ -104,6 +185,7 @@ final class TextDocument: NSDocument {
         didSet {
             if let editor, editor.isViewLoaded {
                 (editor.view.window as? DocumentWindow)?.refreshWorkspaceControls()
+                (editor.view.window as? DocumentWindow)?.prismTabs?.refresh()
             }
         }
     }
@@ -116,7 +198,7 @@ final class TextDocument: NSDocument {
     }
 
     override func read(from data: Data, ofType typeName: String) throws {
-        contents = try TextFile(data: data)
+        contents = try TextFile(data: data, readingAs: explicitEncoding)
         savedBytes = data
         editor?.reloadDocument()
     }
@@ -125,8 +207,29 @@ final class TextDocument: NSDocument {
         try contents.data()
     }
 
+    func readExplicitly(from url: URL, as format: EditorEncoding) throws {
+        guard let before = DiskStamp(url) else { throw CocoaError(.fileReadNoSuchFile) }
+        let bytes = try LocalEditorFile.read(url, limit: 64 * 1024 * 1024)
+        let decoded = try TextFile(data: bytes, readingAs: format)
+        guard DiskStamp(url) == before else { throw CocoaError(.fileReadUnknown) }
+        explicitEncoding = format
+        contents = decoded
+        savedBytes = bytes
+        diskStamp = before
+        fileURL = url
+        fileModificationDate = Date(timeIntervalSince1970: Double(before.modified.tv_sec)
+                                    + Double(before.modified.tv_nsec) / 1_000_000_000)
+        storeVersion(of: url)
+    }
+
+    override func printOperation(withSettings printSettings: [NSPrintInfo.AttributeKey: Any]) throws -> NSPrintOperation {
+        guard let editor else { throw CocoaError(.featureUnsupported) }
+        return try editor.printOperation(settings: printSettings)
+    }
+
     override func writeSafely(to url: URL, ofType typeName: String, for saveOperation: NSDocument.SaveOperationType) throws {
-        let writesOriginal = saveOperation == .saveOperation || saveOperation == .autosaveInPlaceOperation
+        let writesOriginal = saveOperation == .saveOperation || saveOperation == .saveAsOperation
+            || saveOperation == .autosaveInPlaceOperation
         if writesOriginal, fileURL?.standardizedFileURL == url.standardizedFileURL,
            let savedBytes, (try? Data(contentsOf: url)) != savedBytes {
             throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteUnknownError, userInfo: [
@@ -138,6 +241,7 @@ final class TextDocument: NSDocument {
         try super.writeSafely(to: url, ofType: typeName, for: saveOperation)
         if [.saveOperation, .saveAsOperation, .autosaveInPlaceOperation].contains(saveOperation) {
             savedBytes = try contents.data()
+            diskStamp = DiskStamp(url)
             storeVersion(of: url)
         }
     }
@@ -145,8 +249,28 @@ final class TextDocument: NSDocument {
     private var hasLocalEdits: Bool { isDocumentEdited || hasUnautosavedChanges }
 
     func checkForDiskChanges() {
-        guard !hasLocalEdits, let url = fileURL, let stamp = DiskStamp(url), stamp != diskStamp else { return }
-        try? reloadFromDisk()
+        guard let url = fileURL, let stamp = DiskStamp(url), stamp != diskStamp else { return }
+        guard hasLocalEdits else {
+            try? reloadFromDisk()
+            return
+        }
+        guard stamp != reportedConflict, let window = editor?.view.window,
+              window.isKeyWindow, window.attachedSheet == nil else { return }
+        reportedConflict = stamp
+        let alert = NSAlert()
+        alert.messageText = "Файл изменился на диске"
+        alert.informativeText = "Можно оставить правки в этой вкладке, сохранить их в новый файл или перечитать версию с диска со сбросом правок."
+        alert.addButton(withTitle: "Оставить правки")
+        alert.addButton(withTitle: "Сохранить как…")
+        alert.addButton(withTitle: "Перечитать с диска")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, self.fileURL == url else { return }
+            if response == .alertSecondButtonReturn {
+                self.saveAs(nil)
+            } else if response == .alertThirdButtonReturn {
+                self.reloadAndPresentError(discardLocalEdits: true)
+            }
+        }
     }
 
     func requestDiskReload() {
@@ -197,7 +321,7 @@ final class TextDocument: NSDocument {
             return
         }
         diskStamp = stamp
-        contents = try TextFile(data: bytes)
+        contents = try TextFile(data: bytes, readingAs: explicitEncoding)
         savedBytes = bytes
         fileModificationDate = modificationDate
         storeVersion(of: url)
@@ -244,13 +368,22 @@ final class TextDocument: NSDocument {
     }
 
     override func showWindows() {
-        if let parent = windowToJoin, let window = windowControllers.first?.window,
-           parent !== window, parent.isVisible, !window.isVisible,
-           parent.tabGroup?.windows.contains(window) != true {
-            parent.addTabbedWindow(window, ordered: .above)
+        let own = windowControllers.first?.window as? DocumentWindow
+        if let window = own, window.prismTabs == nil {
+            if let parent = windowToJoin as? DocumentWindow, parent !== window, parent.isVisible,
+               !window.isVisible, !parent.isPostIt, let group = parent.prismTabs {
+                group.insert(window)
+            } else if windowToJoin == nil, !window.isVisible, window.isStandalone,
+                      UserDefaults.standard.bool(forKey: "PrismSmoothTabs") {
+                PrismWindowTabs().insert(window)
+            } else if let parent = windowToJoin, parent !== window, parent.isVisible, !window.isVisible,
+                      parent.tabbingMode != .disallowed, parent.tabGroup?.windows.contains(window) != true {
+                parent.addTabbedWindow(window, ordered: .above)
+            }
         }
         windowToJoin = nil
         super.showWindows()
+        if let own, let group = own.prismTabs { group.select(own) }
         if let fileURL { LastDocument().remember(fileURL) }
     }
 }

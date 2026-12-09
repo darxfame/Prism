@@ -3,32 +3,43 @@ import AppKit
 struct DocumentSearch {
     private let expression: NSRegularExpression
     private let isRegularExpression: Bool
+    private let contextualBounds: NSRegularExpression.MatchingOptions = [.withTransparentBounds, .withoutAnchoringBounds]
 
-    init(_ pattern: String, regex: Bool, caseSensitive: Bool) throws {
+    init(_ pattern: String, regex: Bool, caseSensitive: Bool, wholeWord: Bool = false) throws {
         isRegularExpression = regex
-        expression = try NSRegularExpression(
-            pattern: regex ? pattern : NSRegularExpression.escapedPattern(for: pattern),
-            options: caseSensitive ? [] : .caseInsensitive
-        )
+        let query = regex ? pattern : NSRegularExpression.escapedPattern(for: pattern)
+        let bounded = wholeWord ? #"(?<!\w)(?:"# + query + #")(?!\w)"# : query
+        expression = try NSRegularExpression(pattern: bounded, options: caseSensitive ? [] : .caseInsensitive)
     }
 
-    func next(in text: String, from offset: Int, skipping: NSRange?) -> NSRange? {
-        var first: NSRange?
+    func next(in text: String, from offset: Int, skipping: NSRange?, backwards: Bool = false,
+              wraps: Bool = true, scope: NSRange? = nil) -> NSRange? {
+        var fallback: NSRange?
         var next: NSRange?
-        expression.enumerateMatches(in: text, range: fullRange(of: text)) { match, _, stop in
+        expression.enumerateMatches(in: text, options: contextualBounds, range: scope ?? fullRange(of: text)) { match, _, stop in
             guard let range = match?.range, range != skipping else { return }
-            if first == nil { first = range }
-            if range.location >= offset {
-                next = range
-                stop.pointee = true
+            if backwards {
+                fallback = range
+                if NSMaxRange(range) <= offset { next = range }
+                else if next != nil || !wraps { stop.pointee = true }
+            } else {
+                if fallback == nil { fallback = range }
+                if range.location >= offset {
+                    next = range
+                    stop.pointee = true
+                }
             }
         }
-        return next ?? first
+        return next ?? (wraps ? fallback : nil)
     }
 
-    func replacement(in text: String, at range: NSRange, with replacement: String) -> String? {
+    func count(in text: String, scope: NSRange? = nil) -> Int {
+        expression.numberOfMatches(in: text, options: contextualBounds, range: scope ?? fullRange(of: text))
+    }
+
+    func replacement(in text: String, at range: NSRange, with replacement: String, scope: NSRange? = nil) -> String? {
         var selected: NSTextCheckingResult?
-        expression.enumerateMatches(in: text, range: fullRange(of: text)) { match, _, stop in
+        expression.enumerateMatches(in: text, options: contextualBounds, range: scope ?? fullRange(of: text)) { match, _, stop in
             guard let match, match.range.location >= range.location else { return }
             if match.range == range { selected = match }
             stop.pointee = true
@@ -37,10 +48,24 @@ struct DocumentSearch {
         return expression.replacementString(for: selected, in: text, offset: 0, template: template(replacement))
     }
 
-    func replaceAll(in text: String, with replacement: String) -> (String, Int) {
+    func replaceAll(in text: String, with replacement: String, scope: NSRange? = nil) -> (String, Int) {
         let output = NSMutableString(string: text)
-        let count = expression.replaceMatches(in: output, range: fullRange(of: text), withTemplate: template(replacement))
+        let count = expression.replaceMatches(in: output, options: contextualBounds,
+                                              range: scope ?? fullRange(of: text), withTemplate: template(replacement))
         return (output as String, count)
+    }
+
+    func matchOffsets(in text: String, scope: NSRange?, limit: Int) throws -> [Int] {
+        var offsets: [Int] = []
+        expression.enumerateMatches(in: text, options: contextualBounds, range: scope ?? fullRange(of: text)) { result, _, stop in
+            guard !Task.isCancelled else { stop.pointee = true; return }
+            guard let result else { return }
+            offsets.append(result.range.location)
+            if offsets.count > limit { stop.pointee = true }
+        }
+        try Task.checkCancellation()
+        guard offsets.count <= limit else { throw WorkspaceSearchError.tooManyMatches }
+        return offsets
     }
 
     func matches(in text: String, replacingWith replacement: String?, limit: Int) throws -> [WorkspaceMatch] {
@@ -71,16 +96,30 @@ struct DocumentSearch {
 
 final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
     private weak var editor: NSTextView?
+    private let revealInSource: ((Int) -> Void)?
+    private let bookmarkMatches: (([Int]) -> Int)?
     private let query = NSTextField(string: "")
     private let replacement = NSTextField(string: "")
     private let status = NSTextField(labelWithString: "")
     private let regex = NSButton(checkboxWithTitle: "Регулярное выражение", target: nil, action: nil)
     private let caseSensitive = NSButton(checkboxWithTitle: "Учитывать регистр", target: nil, action: nil)
+    private let wholeWord = NSButton(checkboxWithTitle: "Только целые слова", target: nil, action: nil)
+    private let inSelection = NSButton(checkboxWithTitle: "Только в выделении", target: nil, action: nil)
+    private let wrap = NSButton(checkboxWithTitle: "По кругу", target: nil, action: nil)
+    private var selectionScope: NSRange?
+    private var scopeInvalidated = false
+    private var isReplacing = false
     private var lastMatch: NSRange?
+    private var scan: Task<Void, Never>?
 
-    init(editor: NSTextView, initialQuery: String) {
+    init(editor: NSTextView, initialQuery: String, revealInSource: ((Int) -> Void)? = nil,
+         bookmarkMatches: (([Int]) -> Int)? = nil) {
         self.editor = editor
-        super.init(window: NSPanel(contentRect: NSRect(x: 0, y: 0, width: 505, height: 190),
+        self.revealInSource = revealInSource
+        self.bookmarkMatches = bookmarkMatches
+        let selection = editor.selectedRange()
+        selectionScope = selection.length > 0 ? selection : nil
+        super.init(window: NSPanel(contentRect: NSRect(x: 0, y: 0, width: 610, height: 253),
                                    styleMask: [.titled], backing: .buffered, defer: false))
         window?.appearance = editor.window?.effectiveAppearance
         window?.title = "Найти и заменить"
@@ -90,22 +129,48 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
         query.delegate = self
         replacement.placeholderString = "Заменить на"
         replacement.setAccessibilityLabel("Заменить на")
-        regex.target = self
-        regex.action = #selector(resetMatch)
-        caseSensitive.target = self
-        caseSensitive.action = #selector(resetMatch)
+        inSelection.isEnabled = selectionScope != nil
+        inSelection.toolTip = "Искать только в тексте, выделенном до открытия окна."
+        wrap.state = .on
+        wrap.toolTip = "После конца области продолжать с начала и наоборот."
+        for option in [regex, caseSensitive, wholeWord, inSelection, wrap] {
+            option.target = self
+            option.action = #selector(resetMatch)
+        }
+        if let storage = editor.textStorage {
+            NotificationCenter.default.addObserver(self, selector: #selector(sourceChanged(_:)),
+                                                   name: NSTextStorage.didProcessEditingNotification, object: storage)
+        }
 
         let close = NSButton(title: "Готово", target: self, action: #selector(closeSheet))
         close.keyEquivalent = "\u{1b}"
         let next = NSButton(title: "Найти далее", target: self, action: #selector(findNext))
         next.keyEquivalent = "\r"
+        let previous = NSButton(title: "Найти выше", target: self, action: #selector(findPrevious))
+        previous.keyEquivalent = "\r"
+        previous.keyEquivalentModifierMask = [.shift]
+        let count = NSButton(title: "Посчитать", target: self, action: #selector(countMatches))
         let replace = NSButton(title: "Заменить", target: self, action: #selector(replaceSelection))
         let all = NSButton(title: "Заменить всё", target: self, action: #selector(replaceAll))
-        let options = NSStackView(views: [regex, caseSensitive])
-        options.spacing = 16
-        let buttons = NSStackView(views: [close, next, replace, all])
+        replace.isEnabled = editor.isEditable
+        all.isEnabled = editor.isEditable
+        let options = NSStackView(views: [regex, caseSensitive, wholeWord])
+        let scope = NSStackView(views: [inSelection, wrap])
+        options.spacing = 12
+        scope.spacing = 12
+        let buttons = NSStackView(views: [previous, next, count, replace, all, close])
+        let bookmark = NSButton(title: "Отметить найденные строки", target: self, action: #selector(bookmarkMatchingLines))
+        bookmark.toolTip = "Добавить закладки на строки с совпадениями, не удаляя существующие."
+        bookmark.isEnabled = bookmarkMatches != nil
+        let history = SearchHistoryButton { [weak self] value in
+            self?.query.stringValue = value
+            self?.resetMatch()
+        }
+        let queryRow = NSStackView(views: [query, history])
+        query.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        buttons.spacing = 6
         status.textColor = .secondaryLabelColor
-        let content = NSStackView(views: [query, replacement, options, status, buttons])
+        let content = NSStackView(views: [queryRow, replacement, options, scope, status, buttons, bookmark])
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = 8
@@ -116,7 +181,7 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
             content.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
             content.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18),
             content.topAnchor.constraint(equalTo: root.topAnchor, constant: 18),
-            query.widthAnchor.constraint(equalTo: content.widthAnchor),
+            queryRow.widthAnchor.constraint(equalTo: content.widthAnchor),
             replacement.widthAnchor.constraint(equalTo: content.widthAnchor),
             status.widthAnchor.constraint(equalTo: content.widthAnchor)
         ])
@@ -125,65 +190,139 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
 
     required init?(coder: NSCoder) { nil }
 
+    deinit { scan?.cancel() }
+
     func controlTextDidChange(_ notification: Notification) { resetMatch() }
 
+    @objc private func sourceChanged(_ notification: Notification) {
+        guard !isReplacing, let storage = notification.object as? NSTextStorage,
+              storage.editedMask.contains(.editedCharacters) else { return }
+        selectionScope = nil
+        scopeInvalidated = inSelection.state == .on
+        if !scopeInvalidated { inSelection.isEnabled = false }
+        resetMatch()
+        if scopeInvalidated { status.stringValue = "Текст изменился. Откройте поиск заново, чтобы выбрать область." }
+    }
+
     @objc private func resetMatch() {
+        scan?.cancel()
         lastMatch = nil
         status.stringValue = regex.state == .on ? "Группы в замене: $1, $2…" : ""
     }
 
     private func search() -> DocumentSearch? {
+        scan?.cancel()
+        if inSelection.state == .on && (scopeInvalidated || (selectionScope?.length ?? 0) == 0) {
+            status.stringValue = "Выделение недоступно. Откройте поиск заново или выключите поиск по выделению."
+            return nil
+        }
         guard !query.stringValue.isEmpty else {
             status.stringValue = "Введите текст или выражение."
             return nil
         }
         do {
-            return try DocumentSearch(query.stringValue, regex: regex.state == .on,
-                                      caseSensitive: caseSensitive.state == .on)
+            let search = try DocumentSearch(query.stringValue, regex: regex.state == .on,
+                                            caseSensitive: caseSensitive.state == .on, wholeWord: wholeWord.state == .on)
+            SearchHistory.record(query.stringValue)
+            return search
         } catch {
             status.stringValue = "Проверьте синтаксис регулярного выражения."
             return nil
         }
     }
 
+    private var scope: NSRange? { inSelection.state == .on ? selectionScope : nil }
+
     @objc private func closeSheet() {
+        scan?.cancel()
         guard let window else { return }
         window.sheetParent?.endSheet(window)
     }
 
-    @objc private func findNext() {
+    @objc private func findNext() { find(backwards: false) }
+    @objc private func findPrevious() { find(backwards: true) }
+
+    private func find(backwards: Bool) {
         guard let editor, let search = search() else { return }
         let selection = editor.selectedRange()
-        guard let range = search.next(in: editor.string, from: NSMaxRange(selection), skipping: lastMatch) else {
-            status.stringValue = lastMatch == nil ? "Совпадений нет." : "Других совпадений нет."
+        let offset: Int
+        if let scope, lastMatch == nil, selection == scope ||
+            selection.location < scope.location || NSMaxRange(selection) > NSMaxRange(scope) {
+            offset = backwards ? NSMaxRange(scope) : scope.location
+        } else {
+            offset = backwards ? selection.location : NSMaxRange(selection)
+        }
+        let wraps = wrap.state == .on
+        guard let range = search.next(in: editor.string, from: offset, skipping: lastMatch,
+                                      backwards: backwards, wraps: wraps, scope: scope) else {
+            status.stringValue = wraps ? "Больше совпадений нет." : "В этом направлении больше нет совпадений."
             return
         }
         lastMatch = range
+        revealInSource?(range.location)
         editor.setSelectedRange(range)
         editor.scrollRangeToVisible(range)
         status.stringValue = "Совпадение выделено в исходнике."
     }
 
-    @objc private func replaceSelection() {
+    @objc private func countMatches() {
         guard let editor, let search = search() else { return }
+        let source = editor.string
+        let scope = self.scope
+        status.stringValue = "Подсчёт…"
+        let job = Task.detached(priority: .userInitiated) { search.count(in: source, scope: scope) }
+        scan = Task { [weak self] in
+            let count = await job.value
+            guard !Task.isCancelled, let self else { return }
+            self.status.stringValue = "Совпадений: \(count)"
+        }
+    }
+
+    @objc private func bookmarkMatchingLines() {
+        guard let editor, let search = search(), bookmarkMatches != nil else { return }
+        let source = editor.string
+        let scope = self.scope
+        status.stringValue = "Поиск строк…"
+        let job = Task.detached(priority: .userInitiated) { () throws -> [Int] in
+            try search.matchOffsets(in: source, scope: scope, limit: 20_000)
+        }
+        scan = Task { [weak self] in
+            let result = await withTaskCancellationHandler(operation: { await job.result }, onCancel: { job.cancel() })
+            guard !Task.isCancelled, let self else { return }
+            switch result {
+            case .success(let offsets):
+                guard let editor = self.editor, editor.string.utf8.elementsEqual(source.utf8) else { return }
+                let marked = self.bookmarkMatches?(offsets) ?? 0
+                self.status.stringValue = marked == 0 ? "Совпадений нет." : "Строк с закладками по этому запросу: \(marked)"
+            case .failure(let error):
+                self.status.stringValue = error.localizedDescription
+            }
+        }
+    }
+
+    @objc private func replaceSelection() {
+        guard let editor, editor.isEditable, let search = search() else { return }
         let range = editor.selectedRange()
         guard (range.length > 0 || lastMatch == range),
-              let value = search.replacement(in: editor.string, at: range, with: replacement.stringValue) else {
+              let value = search.replacement(in: editor.string, at: range, with: replacement.stringValue, scope: scope) else {
             findNext()
             return
         }
-        replace(range, in: editor, with: value)
+        guard replace(range, in: editor, with: value) else { status.stringValue = "Текст не изменён."; return }
         lastMatch = nil
         status.stringValue = "Замена выполнена."
     }
 
     @objc private func replaceAll() {
-        guard let editor, let search = search() else { return }
+        guard let editor, editor.isEditable, let search = search() else { return }
         let original = editor.string
-        let (updated, count) = search.replaceAll(in: original, with: replacement.stringValue)
+        let (updated, count) = search.replaceAll(in: original, with: replacement.stringValue, scope: scope)
         if !original.utf8.elementsEqual(updated.utf8) {
+            let replaced = scope ?? NSRange(location: 0, length: original.utf16.count)
+            let newLength = replaced.length + updated.utf16.count - original.utf16.count
+            let changed = (updated as NSString).substring(with: NSRange(location: replaced.location, length: newLength))
             let caret = min(editor.selectedRange().location, updated.utf16.count)
-            replace(NSRange(location: 0, length: original.utf16.count), in: editor, with: updated)
+            guard replace(replaced, in: editor, with: changed) else { status.stringValue = "Текст не изменён."; return }
             let string = updated as NSString
             let position = caret < string.length ? string.rangeOfComposedCharacterSequence(at: caret).location : caret
             editor.setSelectedRange(NSRange(location: position, length: 0))
@@ -193,9 +332,25 @@ final class FindReplacePanel: NSWindowController, NSTextFieldDelegate {
         status.stringValue = count == 0 ? "Совпадений нет." : "Заменено совпадений: \(count)"
     }
 
-    private func replace(_ range: NSRange, in editor: NSTextView, with value: String) {
+    private func replace(_ range: NSRange, in editor: NSTextView, with value: String) -> Bool {
+        let before = editor.string as NSString
+        if before.substring(with: range).utf8.elementsEqual(value.utf8) { return true }
+        isReplacing = true
+        defer { isReplacing = false }
         editor.breakUndoCoalescing()
         editor.insertText(value, replacementRange: range)
         editor.breakUndoCoalescing()
+        let after = editor.string as NSString
+        let delta = value.utf16.count - range.length
+        let inserted = NSRange(location: range.location, length: value.utf16.count)
+        guard after.length == before.length + delta, NSMaxRange(inserted) <= after.length,
+              after.substring(with: inserted).utf8.elementsEqual(value.utf8) else { return false }
+        if let scope {
+            selectionScope = NSRange(location: scope.location, length: scope.length + delta)
+        } else if selectionScope != nil {
+            selectionScope = nil
+            inSelection.isEnabled = false
+        }
+        return true
     }
 }

@@ -5,13 +5,18 @@ ARCH ?= $(shell uname -m)
 JAVA_HOME ?= $(shell /usr/libexec/java_home -v 21 2>/dev/null)
 SOURCES := $(wildcard Sources/*.swift)
 RESOURCES := $(shell find Resources -type f)
+CHECK_APP := $(BUILD_DIR)/Checks/Prism.app
+CHECK_EXECUTABLE := $(CHECK_APP)/Contents/MacOS/ReadWrite
+SWIFTC = xcrun swiftc -swift-version 5 -target $(ARCH)-apple-macosx$(MIN_MACOS) -module-cache-path "$(BUILD_DIR)/ModuleCache"
 
-.PHONY: build run check check-preview archive release
+.PHONY: build run check check-preview benchmark lint archive release
 build: $(BUILD_DIR)/prism-build.stamp
 
-$(BUILD_DIR)/prism-build.stamp: $(SOURCES) $(RESOURCES) Info.plist LICENSE Makefile $(BUILD_DIR)/Java/bin/java
+$(BUILD_DIR)/prism-build.stamp: $(SOURCES) $(RESOURCES) Info.plist LICENSE Makefile Tools/PrismClassicPluginHost.cpp $(BUILD_DIR)/Java/bin/java
 	mkdir -p "$(BUILD_DIR)/ModuleCache" "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
-	xcrun swiftc -swift-version 5 -target $(ARCH)-apple-macosx$(MIN_MACOS) -module-cache-path "$(BUILD_DIR)/ModuleCache" $(SOURCES) -o "$(APP)/Contents/MacOS/ReadWrite"
+	$(SWIFTC) $(SOURCES) -o "$(APP)/Contents/MacOS/ReadWrite"
+	xcrun clang++ -std=c++20 -Wall -Wextra -target $(ARCH)-apple-macosx$(MIN_MACOS) Tools/PrismClassicPluginHost.cpp -o "$(APP)/Contents/MacOS/PrismClassicPluginHost"
+	codesign --force --sign - "$(APP)/Contents/MacOS/PrismClassicPluginHost"
 	cp Info.plist "$(APP)/Contents/Info.plist"
 	cp LICENSE "$(APP)/Contents/Resources/LICENSE"
 	cp -R Resources/. "$(APP)/Contents/Resources/"
@@ -27,15 +32,28 @@ $(BUILD_DIR)/Java/bin/java:
 run: build
 	open "$(APP)"
 
-check: build
+$(CHECK_EXECUTABLE): $(BUILD_DIR)/prism-build.stamp $(wildcard Tests/*.swift)
+	mkdir -p "$(CHECK_APP)/Contents/MacOS"
+	cp Info.plist "$(CHECK_APP)/Contents/Info.plist"
+	ln -sfn ../../../Prism.app/Contents/Resources "$(CHECK_APP)/Contents/Resources"
+	$(SWIFTC) -D PRISM_CHECKS $(SOURCES) Tests/*.swift -o "$@"
+
+check: $(CHECK_EXECUTABLE)
+	Tools/update-vendor.sh check
 	plutil -lint "$(APP)/Contents/Info.plist"
 	codesign --verify --strict "$(APP)"
-	"$(APP)/Contents/MacOS/ReadWrite" --check
+	"$(CHECK_EXECUTABLE)"
 
-check-preview: build
-	"$(APP)/Contents/MacOS/ReadWrite" --check-preview
-	"$(APP)/Contents/MacOS/ReadWrite" --check-document
-	"$(APP)/Contents/MacOS/ReadWrite" --check-editor-tools
+check-preview: $(CHECK_EXECUTABLE)
+	"$(CHECK_EXECUTABLE)" --check-preview
+	"$(CHECK_EXECUTABLE)" --check-document
+	"$(CHECK_EXECUTABLE)" --check-editor-tools
+
+benchmark: $(CHECK_EXECUTABLE)
+	Tools/benchmark.sh "$(CHECK_EXECUTABLE)"
+
+lint:
+	xcrun swift-format lint --recursive Sources Tests
 
 archive: build
 	ditto -c -k --sequesterRsrc --keepParent "$(APP)" "$(BUILD_DIR)/Prism-macOS-$(ARCH).zip"

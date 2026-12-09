@@ -8,13 +8,13 @@ GitHub Actions собирает тестовый архив для Apple Silicon
 
 ## Локальный подписанный выпуск
 
-Установите Xcode и Temurin JDK 21 для архитектуры сборки. Импортируйте Developer ID Application в Keychain и настройте профиль через xcrun notarytool store-credentials. Затем выполните.
+Установите Xcode. Импортируйте Developer ID Application в Keychain и настройте профиль через `xcrun notarytool store-credentials`. Скрипт загрузит Temurin для текущей архитектуры и проверит SHA-256 по `Tools/vendor-versions.env`.
 
     export PRISM_SIGN_IDENTITY='Developer ID Application: имя разработчика (идентификатор команды)'
     export PRISM_NOTARY_PROFILE='prism'
-    make release VERSION=0.1.0
+    make release VERSION=0.2.0
 
-Скрипт подпишет приложение и встроенный Java, проверит рендеринг PlantUML, дождётся нотарификации и сохранит ZIP в .build/release-arm64/. Имя файла для Release — Prism-macOS-arm64.zip.
+Скрипт проверит PlantUML перед упаковкой, подпишет все Mach-O в Java и затем приложение с hardened runtime. После нотарификации он прикрепит и проверит билет, проверит Gatekeeper и сохранит `Prism-macOS-arm64.zip` вместе с `Prism-macOS-arm64.zip.sha256` в `.build/release-arm64/`.
 
 ## Выпуск из GitHub Actions
 
@@ -29,7 +29,7 @@ GitHub Actions собирает тестовый архив для Apple Silicon
 | PRISM_NOTARY_KEY_ID | Идентификатор ключа |
 | PRISM_NOTARY_ISSUER | Идентификатор издателя ключа |
 
-Создайте и отправьте тег формата `vX.Y.Z`. Для уже существующего тега откройте **Actions → Release macOS → Run workflow** и укажите тег. Workflow подписывает и нотарифицирует приложение, проверяет Gatekeeper и публикует ZIP. Если у тега уже есть черновик релиза, workflow добавляет архив в него и публикует черновик. Приватные ключи загружаются только во временный Keychain раннера.
+Создайте и отправьте тег формата `vX.Y.Z` после настройки секретов. Для существующего тега откройте **Actions → Release macOS → Run workflow** и укажите тег. Workflow публикует ZIP и его SHA-256. Если у тега уже есть черновик, файлы добавляются перед публикацией. Сертификат и ключ нотарификации хранятся во временной папке раннера на время сборки.
 
 Для локальной установки используйте архив из GitHub или результат `make release` с тем же Developer ID Application. Сборка `make build` использует ad hoc подпись для разработки. Переход с неё на Developer ID может потребовать заново подтвердить доступы macOS.
 
