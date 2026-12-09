@@ -48,12 +48,52 @@ async function resolveLocal(root, name) {
     return real;
 }
 
-function decode(bytes) {
-    const bom = bytes.subarray(0, 3).equals(Buffer.from([239,187,191]));
-    const text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
-    if (text.includes("\0")) throw new Error("Откройте текстовый файл UTF-8, а не двоичные данные.");
+const formats = new Map([
+    ["utf8", ["utf-8",Buffer.alloc(0)]], ["utf8bom", ["utf-8",Buffer.from([239,187,191])]],
+    ["utf16le", ["utf-16le",Buffer.from([255,254])]], ["utf16be", ["utf-16be",Buffer.from([254,255])]],
+    ["windows1251", ["windows-1251",Buffer.alloc(0)]]
+]);
+const binaryCharacters = /[\0-\x08\x0E-\x1A\x1C-\x1F]/;
+
+function decode(bytes, requested) {
+    const marked = ["utf8bom","utf16le","utf16be"].find(format => {
+        const bom = formats.get(format)[1];
+        return bytes.subarray(0,bom.length).equals(bom);
+    });
+    if (marked && requested && requested !== marked) throw new Error("Метка BOM не совпадает с выбранной кодировкой.");
+    const encoding = marked || requested || "utf8";
+    const [label,bom] = formats.get(encoding);
+    let text;
+    try { text = new TextDecoder(label,{fatal:true,ignoreBOM:true}).decode(bytes.subarray(bom.length)); }
+    catch { throw new Error("Файл не является текстом в выбранной кодировке."); }
+    if (binaryCharacters.test(text)) throw new Error("Файл содержит двоичные данные.");
     const endings = new Set(text.match(/\r\n|\n|\r/g) || []);
-    return {text: text.replace(/\r\n|\r/g, "\n"), bom, eol: endings.size > 1 ? null : [...endings][0] || "\n"};
+    return {text:text.replace(/\r\n|\r/g,"\n"),encoding,eol:endings.size>1 ? null : [...endings][0] || "\n"};
+}
+
+let cp1251;
+function encode(text, format, eol) {
+    const [,bom] = formats.get(format);
+    if (!text.isWellFormed() || binaryCharacters.test(text)) throw new Error("Недопустимый текст.");
+    text = text.replaceAll("\n",eol);
+    let body;
+    if (format === "windows1251") {
+        cp1251 ??= new Map(Array.from({length:256},(_,byte) => {
+            try { return [new TextDecoder("windows-1251",{fatal:true}).decode(Uint8Array.of(byte)),byte]; }
+            catch { return [null,byte]; }
+        }));
+        body = Buffer.alloc(text.length);
+        let index = 0;
+        for (const char of text) {
+            const byte = cp1251.get(char);
+            if (byte === undefined) throw new Error("В Windows-1251 нельзя записать часть символов. Сохраните копию в UTF-8.");
+            body[index++] = byte;
+        }
+    } else if (format === "utf16le" || format === "utf16be") {
+        body = Buffer.from(text,"utf16le");
+        if (format === "utf16be") body.swap16();
+    } else body = Buffer.from(text,"utf8");
+    return Buffer.concat([bom,body]);
 }
 
 async function replaceFile(file, data, expected) {
@@ -134,4 +174,4 @@ async function diagram(source, root, java, jar) {
     } finally { await fs.rm(dir, {recursive: true, force: true}); }
 }
 
-module.exports = {readFile, resolveLocal, decode, replaceFile, diagram, textLimit};
+module.exports = {readFile, resolveLocal, decode, encode, formats, replaceFile, diagram, textLimit};

@@ -1,6 +1,7 @@
 "use strict";
 const editorOrigin = "prism://editor";
-let revision = 0, request = 0;
+let revision = 0, request = 0, documentId = 0;
+Object.defineProperty(window,"prismPreviewContext",{value:() => ({revision,documentId})});
 const pending = new Map();
 // Keep the API shared with the macOS WebKit preview without giving this frame native IPC.
 Object.defineProperty(window, "webkit", {value:{messageHandlers:{
@@ -21,7 +22,10 @@ window.addEventListener("message", event => {
     if (event.source !== parent || event.origin !== editorOrigin || !event.data) return;
     const message = event.data;
     if (message.kind === "render") {
+        if (revision !== message.revision) lastText = undefined;
         revision = message.revision;
+        if (documentId !== message.documentId) window.scrollTo(0,0);
+        documentId = message.documentId;
         updatePreview(message.text, true, message.anchor);
         if (message.outline) parent.postMessage({kind:"outline",items:headingsIn(message.text),revision},editorOrigin);
     } else if (message.kind === "layout") {

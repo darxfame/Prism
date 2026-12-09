@@ -23,7 +23,9 @@ function localURL(url) {
     if (!url || /^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(url)) return null;
     const path = url.split(/[?#]/, 1)[0];
     try {
-        return "rw-image://document/?path=" + encodeURIComponent(decodeURIComponent(path));
+        const context = window.prismPreviewContext?.();
+        return "rw-image://document/?path=" + encodeURIComponent(decodeURIComponent(path))
+            + (context ? "&view=" + encodeURIComponent(context.revision) : "");
     } catch {
         return null;
     }
@@ -185,7 +187,7 @@ function installTableResizers() {
         const headers = Array.from(table.tHead?.rows[0]?.cells || []);
         const rows = Array.from(table.rows);
         if (!headers.length) continue;
-        const title = JSON.stringify(headers.map(cell => cell.textContent));
+        const title = JSON.stringify([window.prismPreviewContext?.().documentId, ...headers.map(cell => cell.textContent)]);
         const occurrence = occurrences.get(title) || 0;
         occurrences.set(title, occurrence + 1);
         const key = title + occurrence;

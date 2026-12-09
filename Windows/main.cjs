@@ -4,7 +4,7 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, session } = require
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
-const { readFile, resolveLocal, decode, replaceFile, diagram, textLimit } = require("./files.cjs");
+const { readFile, resolveLocal, decode, encode, formats, replaceFile, diagram, textLimit } = require("./files.cjs");
 
 const editorURL = "prism://editor/index.html";
 const previewURL = "prism://preview/Preview.html";
@@ -20,13 +20,15 @@ protocol.registerSchemesAsPrivileged([
     {scheme:"rw-image", privileges:{standard:true, secure:true}}
 ]);
 
-const editorAssets = new Set(["index.html","editor.js","editor.css","layout.js"]);
+const editorAssets = new Set(["index.html","editor.js","editor.css","layout.js","editor-tools.js"]);
 const types = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8", ".css":"text/css; charset=utf-8",
     ".woff2":"font/woff2", ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".gif":"image/gif",
     ".webp":"image/webp", ".svg":"image/svg+xml", ".bmp":"image/bmp"};
 const imageExtensions = new Set([".png",".jpg",".jpeg",".gif",".webp",".svg",".bmp"]);
 const filters = [{name:"Markdown и текст", extensions:["md","markdown","txt","mdown"]}, {name:"Все файлы", extensions:["*"]}];
-let win, current, dirty = false, revision = 0, busy = false, quitConfirmed = false, startupError;
+let win, current, revision = 0, busy = false, quitConfirmed = false, startupError;
+let nextDocument = 0;
+const documents = new Map(), tabLimit = 32;
 let diagramWork = Promise.resolve();
 let pendingDiagrams = 0;
 
@@ -58,7 +60,7 @@ async function installProtocols() {
     await protocol.handle("rw-image", async ({url}) => {
         try {
             const uri = new URL(url);
-            if (uri.host !== "document") return missing();
+            if (uri.host !== "document" || uri.searchParams.get("view") !== String(current?.revision)) return missing();
             const file = await resolveLocal(current?.root, uri.searchParams.get("path"));
             const ext = path.extname(file).toLowerCase();
             return imageExtensions.has(ext) ? respond(await readFile(file, 8 * 1024 * 1024), types[ext]) : missing();
@@ -66,21 +68,37 @@ async function installProtocols() {
     });
 }
 
-async function fromDisk(file) {
+async function fromDisk(file, requested) {
     const real = await fs.realpath(file);
     const original = await readFile(real, textLimit);
-    const decoded = decode(original);
-    return {...decoded, file:real, root:path.dirname(real), original, revision:++revision};
+    const decoded = decode(original,requested);
+    return {...decoded, file:real, root:path.dirname(real), original};
 }
 
+function activate(document) {
+    if (current !== document) {
+        current = document;
+        current.revision = ++revision;
+    }
+}
+function add(document) {
+    const tab = {...document, id:++nextDocument, dirty:false};
+    documents.set(tab.id,tab);
+    activate(tab);
+}
+function blank() { add({text:"",encoding:"utf8",eol:"\n"}); }
+function samePath(a,b) { return a && b && path.relative(a,b) === ""; }
+function title(document) { return document.file ? path.basename(document.file) : "Без названия"; }
 function state() {
-    return {text:current?.text || "", name:current ? path.basename(current.file) : "Без названия",
-        revision:current?.revision || 0, error:startupError};
+    return {text:current.text, name:title(current), id:current.id, revision:current.revision,
+        markdown:!current.file || /\.(md|markdown|mdown|mkd|mkdn)$/i.test(current.file),
+        tabs:[...documents.values()].map(tab => ({id:tab.id,name:title(tab),dirty:tab.dirty})),error:startupError};
 }
 
-async function confirmDiscard() {
-    if (!dirty) return true;
-    const {response} = await dialog.showMessageBox(win, {type:"warning", message:"Есть несохранённые правки.",
+async function confirmDiscard(tab) {
+    if (tab ? !tab.dirty : ![...documents.values()].some(item => item.dirty)) return true;
+    const message = tab ? "Есть несохранённые правки: "+title(tab) : "Есть вкладки с несохранёнными правками.";
+    const {response} = await dialog.showMessageBox(win,{type:"warning",message,
         buttons:["Отмена","Не сохранять"],defaultId:0,cancelId:0,noLink:true});
     return response === 1;
 }
@@ -113,24 +131,63 @@ function installIPC() {
         win.webContents.setZoomFactor(value);
         return win.webContents.getZoomFactor();
     });
-    handle("open", () => fileAction(async () => {
-        if (!await confirmDiscard()) return null;
-        const {canceled,filePaths} = await dialog.showOpenDialog(win, {filters,properties:["openFile"]});
-        if (canceled) return null;
-        current = await fromDisk(filePaths[0]); dirty = false; startupError = undefined;
+    handle("new", () => fileAction(async () => {
+        if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
+        blank(); startupError = undefined;
         return state();
     }));
-    handle("save", (text, as) => fileAction(async () => {
+    handle("activate", id => fileAction(async () => {
+        const tab = documents.get(id);
+        if (!tab) return null;
+        activate(tab); startupError = undefined;
+        return state();
+    }));
+    handle("close", id => fileAction(async () => {
+        const tab = documents.get(id);
+        if (!tab || !await confirmDiscard(tab)) return null;
+        const order = [...documents.keys()], index = order.indexOf(id);
+        documents.delete(id);
+        if (!documents.size) blank();
+        else if (tab === current) activate(documents.get(order[index+1] ?? order[index-1]));
+        startupError = undefined;
+        return state();
+    }));
+    handle("open", requested => fileAction(async () => {
+        if (requested !== undefined && requested !== "windows1251") throw new Error("Неизвестная кодировка.");
+        const {canceled,filePaths} = await dialog.showOpenDialog(win, {filters,properties:["openFile","multiSelections"]});
+        if (canceled) return null;
+        const errors = [];
+        for (const file of filePaths) {
+            try {
+                const real = await fs.realpath(file);
+                const existing = [...documents.values()].find(tab => samePath(tab.file,real));
+                if (existing) { activate(existing); continue; }
+                if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
+                const opened = await fromDisk(real,requested);
+                if (documents.size === 1 && !current.file && !current.dirty) documents.delete(current.id);
+                add(opened);
+            } catch (error) { errors.push(path.basename(file)+": "+error.message); }
+        }
+        startupError = undefined;
+        return {...state(),warning:errors.join("; ")};
+    }));
+    handle("save", (id, text, as, selectedEncoding) => fileAction(async () => {
+        if (selectedEncoding !== undefined && (as !== true || !formats.has(selectedEncoding))) throw new Error("Неизвестная кодировка.");
         if (typeof text !== "string" || Buffer.byteLength(text) > textLimit || /\0|\r/.test(text)) throw new Error("Недопустимый текст.");
-        let file = current?.file;
+        if (id !== current.id) throw new Error("Активная вкладка изменилась.");
+        let file = current.file;
         if (!file || as === true) {
             const result = await dialog.showSaveDialog(win, {filters,defaultPath:file || "Без названия.md"});
             if (result.canceled) return null;
             file = result.filePath;
         }
         const target = path.join(await fs.realpath(path.dirname(file)), path.basename(file));
-        const same = current?.file && path.relative(current.file, target) === "";
-        if (same && current.eol === null && text !== current.text) {
+        const same = samePath(current.file,target);
+        if ([...documents.values()].some(tab => tab!==current && samePath(tab.file,target))) {
+            throw new Error("Этот файл уже открыт в другой вкладке.");
+        }
+        const encoding = selectedEncoding ?? current.encoding;
+        if (same && current.eol === null && (text !== current.text || encoding !== current.encoding)) {
             throw new Error("Смешанные окончания строк. Сохраните копию через «Сохранить как…».");
         }
         const eol = current?.eol || "\n";
@@ -139,14 +196,18 @@ function installIPC() {
             if (error.code === "ENOENT") return null;
             throw error;
         });
-        const bytes = same && text === current.text ? current.original
-            : Buffer.from((current?.bom ? "\uFEFF" : "") + text.replaceAll("\n", eol));
+        const preserved = same && text === current.text && encoding === current.encoding;
+        const bytes = preserved ? current.original
+            : encode(text,encoding,eol);
         if (bytes.length > textLimit) throw new Error("Размер файла превышает 4 МБ.");
         await replaceFile(target, bytes, expected);
-        current = await fromDisk(target);
+        Object.assign(current,{text, encoding, eol:preserved ? current.eol : eol, file:target,
+            root:path.dirname(target),original:bytes,dirty:false,revision:++revision});
         return state();
     }));
-    ipcMain.on("prism:dirty", (event, value) => { if (trusted(event) && typeof value === "boolean") dirty = value; });
+    ipcMain.on("prism:dirty", (event, id, value) => {
+        if (trusted(event) && typeof value === "boolean" && documents.has(id)) documents.get(id).dirty = value;
+    });
     handle("plantuml", (source, requested) => {
         if (requested !== (current?.revision || 0) || pendingDiagrams >= 12) return {error:"Предпросмотр обновляется."};
         const root = current?.root;
@@ -164,19 +225,38 @@ function installMenu() {
     const command = name => () => win?.webContents.send("prism:command", name);
     Menu.setApplicationMenu(Menu.buildFromTemplate([
         {label:"Файл", submenu:[
+            {label:"Новый",accelerator:"CmdOrCtrl+N",click:command("new")},
+            {label:"Закрыть вкладку",accelerator:"CmdOrCtrl+W",click:command("close")},
             {label:"Открыть…", accelerator:"CmdOrCtrl+O", click:command("open")},
+            {label:"Открыть в Windows-1251…",click:command("open1251")},
             {label:"Сохранить", accelerator:"CmdOrCtrl+S", click:command("save")},
             {label:"Сохранить как…", accelerator:"CmdOrCtrl+Shift+S", click:command("saveAs")},
+            {label:"Сохранить как в кодировке",submenu:[
+                ["UTF-8","utf8"],["UTF-8 BOM","utf8bom"],["UTF-16 LE","utf16le"],["UTF-16 BE","utf16be"],["Windows-1251","windows1251"]
+            ].map(([label,format]) => ({label:label+"…",click:command("encoding:"+format)}))},
             {type:"separator"}, {role:"quit", label:"Выйти"}
         ]},
         {label:"Правка", submenu:[{role:"undo", label:"Отменить"},{role:"redo",label:"Повторить"},
             {type:"separator"},{role:"cut",label:"Вырезать"},{role:"copy",label:"Копировать"},
-            {role:"paste",label:"Вставить"},{role:"selectAll",label:"Выделить всё"}]},
+            {role:"paste",label:"Вставить"},{role:"selectAll",label:"Выделить всё"},
+            {type:"separator"},{label:"Найти и заменить…",accelerator:"CmdOrCtrl+F",click:command("find")},
+            {label:"Следующее совпадение",accelerator:"F3",click:command("findNext")},
+            {label:"Предыдущее совпадение",accelerator:"Shift+F3",click:command("findPrev")},
+            {label:"Строки",submenu:[
+                {label:"Переместить вверх",accelerator:"Alt+Up",click:command("moveUp")},
+                {label:"Переместить вниз",accelerator:"Alt+Down",click:command("moveDown")},
+                {label:"Дублировать",accelerator:"CmdOrCtrl+D",click:command("duplicate")},
+                {label:"Удалить",accelerator:"CmdOrCtrl+Shift+K",click:command("deleteLines")},
+                {label:"Объединить",click:command("joinLines")},
+                {label:"Сортировать выделенные строки",click:command("sortLines")},
+                {label:"Удалить завершающие пробелы",click:command("trimLines")}
+            ]}
+        ]},
         {label:"Вид", submenu:[
             {label:"Увеличить",accelerator:"CmdOrCtrl+Plus",click:command("zoomIn")},
             {label:"Уменьшить",accelerator:"CmdOrCtrl+-",click:command("zoomOut")},
             {label:"Масштаб 100 %",accelerator:"CmdOrCtrl+0",click:command("zoomReset")},
-            {type:"separator"}, {label:"Линейки чтения",accelerator:"CmdOrCtrl+Shift+U",click:command("rulers")}
+            {type:"separator"}, {label:"Номера строк",click:command("numbers")}, {label:"Линейки чтения",accelerator:"CmdOrCtrl+Shift+U",click:command("rulers")}
         ]}
     ]));
 }
@@ -209,6 +289,44 @@ async function checkReadingControls(frame) {
     if (win.webContents.getZoomFactor() !== 1) throw new Error("Reset zoom failed");
 }
 
+async function checkTextEditor() {
+    const run = script => win.webContents.executeJavaScript(script);
+    const select = "document.querySelector('textarea:not([hidden])')";
+    const waitFor = async (script,message) => {
+        for (let attempt=0;attempt<30;attempt++) {
+            if (await run(script)) return;
+            await new Promise(resolve => setTimeout(resolve,50));
+        }
+        throw new Error(message);
+    };
+    const fixture = current.file;
+    const before = current.text;
+    await run("document.querySelector('#save').click()");
+    await waitFor("document.querySelector('#status').textContent==='Сохранено'","Save in the original encoding failed");
+    if (!(await fs.readFile(fixture)).equals(encode(before.replace("- [ ]","- [x]"),"utf16be","\r\n"))) {
+        throw new Error("Saving the preview edit changed UTF-16 BOM or CRLF");
+    }
+    await run("document.querySelector('#new').click()");
+    await waitFor("document.querySelectorAll('.tab').length===2","New tab did not open");
+    await run("(async () => {const e="+select+"; e.focus(); document.execCommand('insertText',false,'b  \\na\\nβ b\\n'); e.setSelectionRange(0,0); })()");
+    const menu = Menu.getApplicationMenu().items.find(item => item.label === "Правка").submenu;
+    const lines = menu.items.find(item => item.label === "Строки").submenu;
+    lines.items.find(item => item.label === "Переместить вниз").click();
+    await waitFor(select+".value==='a\\nb  \\nβ b\\n'","Move line command failed");
+    await run("document.execCommand('undo')");
+    await waitFor(select+".value==='b  \\na\\nβ b\\n'","Undo after moving a line failed");
+    await run("document.querySelector('#find').click(); document.querySelector('#query').value='b';"
+        + "document.querySelector('#find-word').checked=true; document.querySelector('#replacement').value='x';"
+        + "document.querySelector('#replace-all').click(); document.querySelector('#numbers').click()");
+    await waitFor(select+".value==='x  \\na\\nβ x\\n' && document.querySelector('#gutter span')?.textContent==='1'","Replace or line numbers failed");
+    await run("document.querySelector('.tab button').click()");
+    await waitFor(select+".value.includes('# Prism Windows')","First tab lost its contents");
+    await run("document.querySelectorAll('.tab')[1].firstChild.click()");
+    await waitFor(select+".value==='x  \\na\\nβ x\\n'","Unsaved edits did not survive tab switch");
+    await run(select+".focus(); document.execCommand('undo')");
+    await waitFor(select+".value==='b  \\na\\nβ b\\n'","Undo history did not survive tab switch");
+}
+
 async function runSmoke(report) {
     if (!report) throw new Error("Missing PRISM_SMOKE_REPORT");
     const until = Date.now() + 45000;
@@ -233,7 +351,8 @@ async function runSmoke(report) {
                 }
                 if (!changed) throw new Error("Preview task did not update the source");
                 await checkReadingControls(frame);
-                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers\n");
+                await checkTextEditor();
+                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save\n");
                 return;
             }
         }
@@ -260,19 +379,20 @@ app.whenReady().then(async () => {
             await fs.writeFile(path.join(temp, "include.puml"), "Alice -> Bob: Local include\n");
             await fs.writeFile(path.join(temp, "dot.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQNFUCAADbAHHQzi48AAAAAElFTkSuQmCC", "base64"));
             const name = path.join(temp, "prism.md");
-            await fs.writeFile(name, [
+            await fs.writeFile(name, encode([
                 "# Prism Windows","", "- [ ] Example", "", "$x^2$", "", "| A | B |","| --- | --- |","| 1 | 2 |","", "![dot](dot.png)","",
                 "\x60\x60\x60mermaid","flowchart TD","A --> B","\x60\x60\x60","",
                 "\x60\x60\x60plantuml","!include include.puml","\x60\x60\x60"
-            ].join("\n"));
-            current = await fromDisk(name);
+            ].join("\n"),"utf16be","\r\n"));
+            add(await fromDisk(name));
         } else {
             const arg = process.argv.slice(app.isPackaged ? 1 : 2).find(item => !item.startsWith("-") && /\.(?:md|markdown|mdown|txt)$/i.test(item));
             if (arg) {
-                try { current = await fromDisk(path.resolve(arg)); }
+                try { add(await fromDisk(path.resolve(arg))); }
                 catch (error) { startupError = error.message; }
             }
         }
+        if (!current) blank();
         win = new BrowserWindow({width:1160,height:755,minWidth:690,minHeight:430,show:false,title:"Prism",
             webPreferences:{preload:path.join(__dirname,"preload.cjs"),nodeIntegration:false,contextIsolation:true,sandbox:true}});
         win.webContents.setWindowOpenHandler(() => ({action:"deny"}));
@@ -281,7 +401,7 @@ app.whenReady().then(async () => {
             if (target !== editorURL && target !== previewURL) event.preventDefault();
         });
         win.on("close", event => {
-            if (!dirty || quitConfirmed) return;
+            if (quitConfirmed || ![...documents.values()].some(tab => tab.dirty)) return;
             event.preventDefault();
             if (busy) return;
             busy = true;

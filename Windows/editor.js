@@ -1,7 +1,9 @@
 "use strict";
 
 const frame = document.querySelector("iframe");
-const editor = document.querySelector("textarea");
+const template = document.querySelector("textarea");
+const docs = new Map(), tabbar = document.querySelector("#tabs");
+let editor = template, active;
 const shell = document.querySelector("main");
 const outline = document.querySelector("#outline");
 const status = document.querySelector("#status");
@@ -9,7 +11,8 @@ const filename = document.querySelector("#filename");
 const openButton = document.querySelector("#open");
 const saveButton = document.querySelector("#save");
 const previewOrigin = "prism://preview";
-let savedText = "", name = "Без названия", revision = 0, ready = false, operation = false, timer;
+const mdModes = [...document.querySelectorAll("button[data-view]")].filter(button => button.dataset.view !== "source");
+let markdown = true, revision = 0, ready = false, operation = false, timer;
 const reading = createReadingLayout(frame, settings => {
     if (ready) toPreview({kind:"layout",settings});
 });
@@ -24,22 +27,80 @@ function caret() {
     return {line,column,y,end:false};
 }
 function render(rebuildOutline = false) {
-    if (!ready) return;
-    toPreview({kind:"render",text:editor.value,revision,
+    if (!ready || !active || !markdown) return;
+    toPreview({kind:"render",text:editor.value,revision,documentId:active.id,
         anchor:shell.dataset.view === "split" ? caret() : null, outline:rebuildOutline});
 }
 function sync() { clearTimeout(timer); timer = setTimeout(() => render(false), 80); }
 function changed() {
-    const dirty = savedText !== editor.value;
-    window.prism.dirty(dirty);
-    filename.textContent = name + (dirty ? " •" : "");
-    document.title = "Prism · " + filename.textContent;
+    if (!active) return;
+    const dirty = active.savedText !== editor.value;
+    window.prism.dirty(active.id,dirty);
+    active.dirty = dirty;
+    active.label.textContent = dirty ? active.name+" •" : active.name;
+    filename.textContent = active.label.textContent;
+    document.title = "Prism · "+filename.textContent;
 }
-function accept(state, keep = false) {
-    name = state.name;
+function makeDocument(item,text) {
+    const input = docs.size === 0 && !template.dataset.document ? template : template.cloneNode(false);
+    input.removeAttribute("id");
+    input.dataset.document = item.id;
+    input.value = text ?? "";
+    input.hidden = true;
+    if (!input.parentNode) document.querySelector("#source-body").append(input);
+    input.addEventListener("input",() => {
+        changed(); clearTimeout(timer); timer = setTimeout(()=>render(true),130);
+    });
+    for (const event of ["click","keyup","scroll"]) input.addEventListener(event,() => {if (editor === input) sync();});
+    const tab = document.createElement("div"), label = document.createElement("button"), close = document.createElement("button");
+    tab.className = "tab";
+    label.title = item.name;
+    label.addEventListener("click",() => fileAction(() => window.prism.activate(item.id),accept));
+    close.textContent = "×";
+    close.setAttribute("aria-label","Закрыть "+item.name);
+    close.addEventListener("click",() => closeTab(item.id));
+    tab.append(label,close);
+    tabbar.append(tab);
+    return {id:item.id,input,tab,label,close,name:item.name,savedText:text,view:"split"};
+}
+function accept(state) {
+    clearTimeout(timer);
+    for (const item of state.tabs) {
+        if (!docs.has(item.id)) docs.set(item.id,makeDocument(item,item.id===state.id ? state.text : undefined));
+    }
+    for (const [id,doc] of docs) {
+        if (!state.tabs.some(tab => tab.id === id)) {
+            doc.input.remove(); doc.tab.remove(); docs.delete(id);
+        }
+    }
+    const switched = active?.id !== state.id;
+    active = docs.get(state.id);
+    active.name = state.name;
+    if (active.savedText === undefined) active.input.value = state.text;
+    active.savedText = state.text;
+    editor = active.input;
+    for (const doc of docs.values()) {
+        doc.input.hidden = doc !== active;
+        doc.label.setAttribute("aria-current",String(doc === active));
+    }
+    for (const item of state.tabs) {
+        const doc = docs.get(item.id);
+        doc.name = item.name;
+        doc.label.title = item.name;
+        doc.close.setAttribute("aria-label","Закрыть "+item.name);
+        doc.label.textContent = item.name+((doc.savedText === undefined ? item.dirty : doc.input.value !== doc.savedText) ? " •" : "");
+    }
     revision = state.revision;
-    savedText = state.text;
-    if (!keep) editor.value = savedText;
+    markdown = state.markdown !== false;
+    for (const button of mdModes) button.disabled = !markdown;
+    outline.disabled = !markdown;
+    document.querySelector("#ruler-toggle").disabled = !markdown;
+    setMode(markdown ? active.view : "source");
+    editing.setEditor(editor);
+    if (switched) {
+        if (shell.dataset.view !== "reading") editor.focus();
+        else active.label.focus();
+    }
     changed();
     render(true);
 }
@@ -50,15 +111,18 @@ async function fileAction(action, success) {
     try {
         const result = await action();
         if (result?.error) { status.textContent = result.error; return; }
-        if (result) success(result);
+        if (result) { status.textContent = result.warning || ""; success(result); }
     } catch (error) { status.textContent = error.message; }
     finally { operation = false; openButton.disabled = saveButton.disabled = false; }
 }
-const open = () => fileAction(() => window.prism.open(), result => { accept(result); status.textContent = ""; });
-const save = as => {
-    const contents = editor.value;
-    return fileAction(() => window.prism.save(contents, as), result => {
-        accept(result, editor.value !== contents);
+const open = format => fileAction(() => window.prism.open(format),accept);
+const createTab = () => fileAction(() => window.prism.create(),accept);
+const closeTab = id => fileAction(() => window.prism.close(id),accept);
+const save = (as,format) => {
+    if (!active) return;
+    const id = active.id, contents = editor.value;
+    return fileAction(() => window.prism.save(id,contents,as,format),result => {
+        accept(result);
         status.textContent = "Сохранено";
     });
 };
@@ -78,7 +142,7 @@ window.addEventListener("message", async event => {
     const msg = event.data;
     if (msg.kind === "ready") { ready = true; reading.refresh(); render(true); return; }
     if (msg.kind === "zoomWheel" && (msg.delta === -1 || msg.delta === 1)) { reading.wheel(msg.delta); return; }
-    if (msg.revision !== revision) return;
+    if (!active || msg.revision !== revision) return;
     if (msg.kind === "outline" && Array.isArray(msg.items)) {
         outline.replaceChildren(new Option("Оглавление",""));
         for (const item of msg.items) {
@@ -104,25 +168,34 @@ window.addEventListener("message", async event => {
         toPreview({kind:"diagramResult",id:msg.id,result});
     }
 });
-openButton.addEventListener("click",open);
+openButton.addEventListener("click",() => open());
+document.querySelector("#new").addEventListener("click",createTab);
 saveButton.addEventListener("click",()=>save(false));
 window.prism.onCommand(command => {
     if (command === "open") open();
+    else if (command === "open1251") open("windows1251");
+    else if (command.startsWith("encoding:")) save(true,command.slice(9));
+    else if (command === "new") createTab();
+    else if (command === "close" && active) closeTab(active.id);
     else if (command === "save" || command === "saveAs") save(command === "saveAs");
-    else reading.command(command);
+    else if (!editing.command(command)) reading.command(command);
+});
+function setMode(mode) {
+    shell.dataset.view = mode;
+    for (const peer of document.querySelectorAll("button[data-view]")) peer.setAttribute("aria-pressed",String(peer.dataset.view===mode));
+    reading.refresh();
+}
+const editing = createEditorTools(() => {
+    if (active && shell.dataset.view === "reading") { active.view = "split"; setMode("split"); }
 });
 for (const button of document.querySelectorAll("button[data-view]")) {
     button.addEventListener("click", () => {
-        shell.dataset.view = button.dataset.view;
-        for (const peer of document.querySelectorAll("button[data-view]")) peer.setAttribute("aria-pressed",peer===button?"true":"false");
-        reading.refresh();
+        if (markdown && active) active.view = button.dataset.view;
+        setMode(button.dataset.view);
+        editing.refresh();
         render(false);
     });
 }
-editor.addEventListener("input", () => {
-    changed(); clearTimeout(timer); timer = setTimeout(()=>render(true),130);
-});
-for (const event of ["click","keyup","scroll"]) editor.addEventListener(event,sync);
 outline.addEventListener("change", () => {
     if (outline.value === "") return;
     const line = Number(outline.value);
@@ -130,4 +203,4 @@ outline.addEventListener("change", () => {
     if (shell.dataset.view !== "source") toPreview({kind:"jump",line});
     outline.selectedIndex = 0;
 });
-window.prism.initial().then(state => {accept(state); if (state.error) status.textContent=state.error;});
+window.prism.initial().then(state => { if (state.id) accept(state); if (state.error) status.textContent=state.error; });

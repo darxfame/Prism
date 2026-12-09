@@ -7,13 +7,17 @@
   <title>Prism</title>
   <link rel="stylesheet" href="editor.css">
   <script defer src="layout.js"></script>
+  <script defer src="editor-tools.js"></script>
   <script defer src="editor.js"></script>
 </head>
 <body>
   <header>
     <div class="tools" aria-label="Файл">
+      <button id="new" title="Новый файл (Ctrl+N)" aria-label="Новый файл">+</button>
       <button id="open" title="Открыть файл (Ctrl+O)">Открыть…</button>
       <button id="save" title="Сохранить (Ctrl+S)">Сохранить</button>
+      <button id="find" title="Найти и заменить (Ctrl+F)">Найти</button>
+      <button id="numbers" title="Номера строк" aria-pressed="false">123</button>
     </div>
     <div class="tools" aria-label="Режим просмотра">
       <button data-view="source" aria-pressed="false">Исходник</button>
@@ -30,8 +34,26 @@
       <option value="">Оглавление</option>
     </select>
   </header>
+  <nav id="tabs" aria-label="Открытые файлы"></nav>
   <main data-view="split">
-    <textarea id="source" spellcheck="false" aria-label="Исходник Markdown"></textarea>
+    <section id="source-pane" aria-label="Редактор исходника">
+      <form id="find-bar" role="search" hidden>
+        <input id="query" type="search" aria-label="Найти" placeholder="Найти">
+        <button type="submit" title="Следующее совпадение (Enter)">Далее</button>
+        <button type="button" id="find-prev" title="Предыдущее совпадение (Shift+Enter)">Назад</button>
+        <label><input id="find-case" type="checkbox"> Регистр</label>
+        <label><input id="find-word" type="checkbox"> Целые слова</label>
+        <button type="button" id="find-close" title="Закрыть поиск (Esc)" aria-label="Закрыть поиск">×</button>
+        <input id="replacement" type="text" aria-label="Заменить на" placeholder="Заменить на">
+        <button type="button" id="replace-next">Заменить</button>
+        <button type="button" id="replace-all">Заменить все</button>
+        <output id="find-result" aria-live="polite"></output>
+      </form>
+      <div id="source-body">
+        <div id="gutter" aria-hidden="true" hidden></div>
+        <textarea id="source" wrap="off" spellcheck="false" aria-label="Исходный текст"></textarea>
+      </div>
+    </section>
     <section id="preview-pane" aria-label="Область чтения">
       <div id="ruler-controls" hidden>
         <label>Текст
