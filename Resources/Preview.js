@@ -110,21 +110,21 @@ function diagramIntrinsicWidth(svgHead) {
     const width = Number(box?.[2]);
     return box?.length === 4 && Number.isFinite(width) && width > 0 ? Math.min(width, 16384) : 0;
 }
-function installDiagramView(diagram, image, intrinsicWidth) {
-    const tools = document.createElement("div");
+function installZoomView(image, intrinsicWidth, diagram = null) {
+    const tools = document.createElement("span");
     tools.className = "diagram-tools";
     tools.setAttribute("role", "group");
-    tools.setAttribute("aria-label", "Масштаб схемы");
-    const viewport = document.createElement("div");
+    tools.setAttribute("aria-label", diagram ? "Масштаб схемы" : "Масштаб изображения");
+    const viewport = document.createElement("span");
     viewport.className = "diagram-view";
     viewport.tabIndex = 0;
     viewport.setAttribute("role", "region");
-    viewport.setAttribute("aria-label", image.alt);
+    viewport.setAttribute("aria-label", image.alt || "Изображение");
     const percentages = [50, 75, 100, 125, 150, 200, 300, 400, 600, 800];
     const fit = percentages.indexOf(100);
     let step = fit, local = false;
     const label = document.createElement("output");
-    label.setAttribute("aria-label", "Масштаб схемы относительно вписывания");
+    label.setAttribute("aria-label", "Масштаб относительно вписывания");
     const button = (text, title, action) => {
         const node = document.createElement("button");
         node.type = "button";
@@ -134,9 +134,9 @@ function installDiagramView(diagram, image, intrinsicWidth) {
         node.addEventListener("click", action);
         return node;
     };
-    const minus = button("−", "Уменьшить схему", () => change(step - 1));
-    const plus = button("+", "Увеличить схему", () => change(step + 1));
-    const reset = button("Вписать", "Сбросить масштаб схемы и вписать её в колонку", () => {
+    const minus = button("−", diagram ? "Уменьшить схему" : "Уменьшить изображение", () => change(step - 1));
+    const plus = button("+", diagram ? "Увеличить схему" : "Увеличить изображение", () => change(step + 1));
+    const reset = button("Вписать", "Сбросить масштаб и вписать в колонку", () => {
         change(fit);
         viewport.scrollLeft = 0;
     });
@@ -161,8 +161,23 @@ function installDiagramView(diagram, image, intrinsicWidth) {
         change(step - Math.sign(event.deltaY));
     }, {passive: false});
     tools.append(minus, label, plus, reset);
-    viewport.append(image);
-    diagram.replaceChildren(tools, viewport);
+    if (diagram) {
+        viewport.append(image);
+        diagram.replaceChildren(tools, viewport);
+    } else {
+        const link = image.closest("a");
+        const item = link?.childNodes.length === 1 ? link : image;
+        const wrapper = document.createElement("span");
+        wrapper.className = "markdown-image-zoom";
+        item.before(wrapper);
+        wrapper.append(tools, viewport);
+        viewport.append(item);
+        // Keep controls out of the parent link when the link also contains text.
+        if (link && item === image) link.after(tools);
+        const reserveWidth = () => wrapper.style.setProperty("--image-width", image.naturalWidth + "px");
+        reserveWidth();
+        image.addEventListener("load", reserveWidth, {once:true});
+    }
     diagramSizes.set(viewport,size);
     diagramResize?.observe(viewport);
     change(fit, false);
@@ -196,7 +211,7 @@ async function renderDiagrams() {
             const image = new Image();
             image.alt = engine === "mermaid" ? "Схема Mermaid" : "Схема PlantUML";
             image.src = url;
-            installDiagramView(diagram, image, diagramIntrinsicWidth(svgHead));
+            installZoomView(image, diagramIntrinsicWidth(svgHead), diagram);
         } catch (error) {
             if (!diagram.isConnected) continue;
             const message = document.createElement("div");
@@ -391,6 +406,13 @@ function updatePreview(text, markdown, anchor) {
         sourceLines = text.split(/\r\n|\n|\r/);
         if (markdown) {
             content.innerHTML = markdownRenderer.render(text);
+            if (window.prismPreviewContext) {
+                for (const image of content.querySelectorAll('img[src^="rw-image:"], img[src^="data:"]')) {
+                    const install = () => { if (image.isConnected) installZoomView(image, 0); };
+                    if (image.naturalWidth) install();
+                    else image.addEventListener("load", install, {once:true});
+                }
+            }
             installTableResizers();
             diagramQueue = diagramQueue.then(renderDiagrams);
         } else {

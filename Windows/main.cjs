@@ -355,6 +355,30 @@ async function checkReadingControls(frame) {
         return initial>0 && enlarged>initial*1.9 && overflow && Math.abs(initial-image.getBoundingClientRect().width)<1;
     })()`);
     if (!diagramZoom) throw new Error("PlantUML did not grow and reset independently");
+    const imageZoom = await frame.executeJavaScript(`(() => {
+        const image = document.querySelector('img[alt="wide image"]');
+        const block = image?.closest('.markdown-image-zoom');
+        if (!block) return false;
+        const view = block.querySelector('.diagram-view');
+        const [minus, plus, fit] = block.querySelectorAll('button');
+        const width = () => image.getBoundingClientRect().width;
+        fit.click();
+        const initial = width();
+        image.dispatchEvent(new WheelEvent('wheel',{deltaY:-120,ctrlKey:true,bubbles:true,cancelable:true}));
+        if (width() < initial * 1.2 || block.querySelector('output').textContent !== '125 %') return false;
+        image.dispatchEvent(new WheelEvent('wheel',{deltaY:120,bubbles:true,cancelable:true}));
+        if (block.querySelector('output').textContent !== '125 %') return false;
+        minus.click();
+        if (Math.abs(width() - initial) >= 1) return false;
+        plus.click(); plus.click(); plus.click();
+        if (width() < initial * 1.9 || view.scrollWidth <= view.clientWidth) return false;
+        view.scrollLeft = 100;
+        fit.click();
+        return initial > 0 && Math.abs(width() - initial) < 1 && view.scrollLeft === 0;
+    })()`);
+    await sleep();
+    if (!imageZoom || Math.abs(win.webContents.getZoomFactor()-zoomed)>0.001)
+        throw new Error("Image zoom, overflow or fit failed, or changed the document zoom");
     await win.webContents.executeJavaScript("document.querySelector('[data-ui=ruler-reset]').click(); document.querySelector('#zoom-reset').click()");
     await sleep();
     if (win.webContents.getZoomFactor() !== 1) throw new Error("Reset zoom failed");
@@ -541,7 +565,7 @@ async function runSmoke(report) {
                 await checkReadingControls(frame);
                 await checkTextEditor();
                 await checkWorkspaceSplit();
-                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, PlantUML zoom width/scroll/reset, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save, two workspace groups and split move with Undo, line/column parity\n");
+                await fs.writeFile(report, "PASS Windows preview: bundled math, Mermaid and Java/PlantUML, local include and image, table handles, task bridge, Ctrl+wheel and reading rulers, PlantUML and image zoom width/scroll/reset, tabs, search and replace, line numbers and editing with Undo, UTF-16 BOM and CRLF save, two workspace groups and split move with Undo, line/column parity\n");
                 return;
             }
         }
@@ -567,9 +591,10 @@ app.whenReady().then(async () => {
             temp = await fs.mkdtemp(path.join(os.tmpdir(), "prism-windows-check-"));
             await fs.writeFile(path.join(temp, "include.puml"), "Alice -> Bob: Local include\n");
             await fs.writeFile(path.join(temp, "dot.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGOQNFUCAADbAHHQzi48AAAAAElFTkSuQmCC", "base64"));
+            await fs.writeFile(path.join(temp, "wide.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="100" viewBox="0 0 1600 100"><rect width="1600" height="100" fill="gray"/></svg>');
             const name = path.join(temp, "prism.md");
             await fs.writeFile(name, encode([
-                "# Prism Windows","", "- [ ] Example", "", "$x^2$", "", "| A | B |","| --- | --- |","| 1 | 2 |","", "![dot](dot.png)","",
+                "# Prism Windows","", "- [ ] Example", "", "$x^2$", "", "| A | B |","| --- | --- |","| 1 | 2 |","", "![dot](dot.png)","", "![wide image](wide.svg)","",
                 "\x60\x60\x60mermaid","flowchart TD","A --> B","\x60\x60\x60","",
                 "\x60\x60\x60plantuml","!include include.puml","\x60\x60\x60"
             ].join("\n"),"utf16be","\r\n"));

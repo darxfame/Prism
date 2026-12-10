@@ -84,7 +84,10 @@
       border-radius: 4px; padding: .12em .65em; min-width: 2em; }
     .diagram-tools button:disabled { opacity: .5; }
     .diagram-tools output { font-variant-numeric: tabular-nums; min-width: 4ch; text-align: center; }
-    .diagram-view { overflow: auto; scrollbar-width: thin; }
+    .diagram-view { display: block; overflow: auto; scrollbar-width: thin; }
+    .markdown-image-zoom { display: inline-block; vertical-align: middle; text-indent: 0;
+      width: min(100%, max(12rem, var(--image-width, 0px))); }
+    .markdown-image-zoom .diagram-view img { margin-inline: 0; }
     .diagram-view img { display: block; margin-inline: auto; }
     .diagram-view img[style] { max-width: none; }
     @media print {

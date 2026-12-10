@@ -16,7 +16,7 @@
 
 ## Windows
 
-[Сборки Windows x64](https://github.com/darxfame/Prism/actions/workflows/windows.yml) · [Что работает и как собрать](Windows/README.md)
+[Скачать Windows x64 EXE](https://github.com/darxfame/Prism/releases/latest/download/Prism-Windows-x64.exe) · [Что работает и как собрать](Windows/README.md)
 
 Это предварительная версия для Markdown, а не полный перенос macOS-редактора.
 

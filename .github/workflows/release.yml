@@ -1,4 +1,4 @@
-name: Release macOS
+name: Release Prism
 
 on:
   push:
@@ -13,8 +13,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: prism-release-${{ inputs.tag || github.ref_name }}
+
 jobs:
+  windows:
+    uses: ./.github/workflows/windows.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+
   release:
+    needs: windows
     runs-on: macos-15
     permissions:
       contents: write
@@ -27,6 +36,10 @@ jobs:
         with:
           path: .build/release-arm64/Temurin/*.tar.gz
           key: temurin-${{ runner.arch }}-${{ hashFiles('Tools/vendor-versions.env') }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: Prism-Windows-x64
+          path: .build/release-windows
       - name: Sign and publish Prism
         env:
           GH_TOKEN: ${{ github.token }}
@@ -37,6 +50,8 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$PRISM_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          windows=.build/release-windows
+          (cd "$windows" && tr -d '\r' < Prism-Windows-x64.exe.sha256 | shasum -a 256 -c -)
           : "${PRISM_SIGN_P12:?Configure the Prism signing container}"
           : "${PRISM_SIGN_P12_PASSWORD:?Configure the Prism signing password}"
           umask 077
@@ -49,14 +64,16 @@ jobs:
           unset PRISM_SIGN_P12 PRISM_SIGN_P12_PASSWORD
           make release VERSION="$PRISM_RELEASE_TAG"
           archive=.build/release-arm64/Prism-macOS-arm64.zip
+          assets=("$archive" "$archive.sha256" "$archive.sig"
+                  "$windows/Prism-Windows-x64.exe" "$windows/Prism-Windows-x64.exe.sha256")
           existing="$(gh release view "$PRISM_RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null || true)"
           if [[ "$existing" == true ]]; then
-            gh release upload "$PRISM_RELEASE_TAG" "$archive" "$archive.sha256" "$archive.sig" --clobber
-            gh release edit "$PRISM_RELEASE_TAG" --draft=false
+            gh release upload "$PRISM_RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$PRISM_RELEASE_TAG" --draft=false --latest
           elif [[ "$existing" == false ]]; then
             echo "Release already published."
           else
-            gh release create "$PRISM_RELEASE_TAG" "$archive" "$archive.sha256" "$archive.sig" --verify-tag --generate-notes \
+            gh release create "$PRISM_RELEASE_TAG" "${assets[@]}" --verify-tag --latest --generate-notes \
                 --title "Prism $PRISM_RELEASE_TAG" \
-                --notes 'Сборка подписана собственным сертификатом Prism. При первом запуске скачанной сборки macOS может запросить подтверждение в «Конфиденциальность и безопасность».'
+                --notes $'**Windows 10/11 x64:** скачайте Prism-Windows-x64.exe. Переносимый EXE без Authenticode-подписи. Ctrl+колесо или кнопки на изображении меняют его масштаб в предпросмотре.\n\n**macOS Apple Silicon:** скачайте Prism-macOS-arm64.zip. Сборка подписана собственным сертификатом Prism; macOS может запросить подтверждение первого запуска.'
           fi
