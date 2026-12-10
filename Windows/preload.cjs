@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld("prism", {
     initial: () => ipcRenderer.invoke("prism:initial"),
     open: (group,format) => ipcRenderer.invoke("prism:open", group, format),
     save: (id, text, as, format) => ipcRenderer.invoke("prism:save", id, text, as, format),
+    saveAll: () => ipcRenderer.invoke("prism:saveAll"),
+    reopen: () => ipcRenderer.invoke("prism:reopen"),
     create: group => ipcRenderer.invoke("prism:new", group),
     split: () => ipcRenderer.invoke("prism:split"),
     move: id => ipcRenderer.invoke("prism:move", id),
@@ -12,5 +14,7 @@ contextBridge.exposeInMainWorld("prism", {
     zoom: value => ipcRenderer.invoke("prism:zoom", value),
     dirty: (id, value) => ipcRenderer.send("prism:dirty", id, value),
     plantuml: (source, revision) => ipcRenderer.invoke("prism:plantuml", source, revision),
+    onSaved: handler => ipcRenderer.on("prism:saved", (_event,id,text) => handler(id,text)),
+    onNotice: handler => ipcRenderer.on("prism:notice", (_event,text,state) => handler(text,state)),
     onCommand: handler => ipcRenderer.on("prism:command", (_event, command) => handler(command))
 });

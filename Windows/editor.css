@@ -132,3 +132,6 @@ footer { display:flex; gap:12px; padding:5px 12px; border-top: 1px solid var(--l
 .column-dialog :is(input, select, button):focus-visible {
     outline:2px solid var(--muted); outline-offset:-1px;
 }
+
+.rectangle-selection { position:fixed; overflow:hidden; pointer-events:none; z-index:1; }
+.rectangle-selection span { position:absolute; background:light-dark(#4a83ce55,#83b8ff55); }

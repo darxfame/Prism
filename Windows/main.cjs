@@ -28,7 +28,7 @@ const imageExtensions = new Set([".png",".jpg",".jpeg",".gif",".webp",".svg",".b
 const filters = [{name:"Markdown и текст", extensions:["md","markdown","txt","mdown"]}, {name:"Все файлы", extensions:["*"]}];
 let win, current, revision = 0, busy = false, quitConfirmed = false, startupError;
 let nextDocument = 0, focus = 0;
-const documents = new Map(), selected = [null,null], tabLimit = 32;
+const documents = new Map(), selected = [null,null], closed = [], tabLimit = 32;
 let diagramWork = Promise.resolve();
 let pendingDiagrams = 0;
 
@@ -88,6 +88,7 @@ function add(document,group=0) {
     const tab = {...document, id:++nextDocument, group, revision:++revision, dirty:false};
     documents.set(tab.id,tab);
     activate(tab);
+    return tab;
 }
 function blank(group=0) { add({text:"",encoding:"utf8",eol:"\n"},group); }
 function samePath(a,b) { return a && b && path.relative(a,b) === ""; }
@@ -98,17 +99,45 @@ function state() {
     return {focus, groups:selected.map(id => {
         const tab = documents.get(id);
         if (!tab) return null;
-        return {id:tab.id, text:tab.text, revision:tab.revision,
+        return {id:tab.id, text:tab.text, revision:tab.revision, restore:tab.restore,
             markdown:!tab.file || /\.(md|markdown|mdown|mkd|mkdn)$/i.test(tab.file)};
     }), tabs:[...documents.values()].map(tab => ({id:tab.id,group:tab.group,name:title(tab),dirty:tab.dirty})),error:startupError};
 }
 
-async function confirmDiscard(tab) {
-    if (tab ? !tab.dirty : ![...documents.values()].some(item => item.dirty)) return true;
+async function closeChoice(tab) {
     const message = tab ? "Есть несохранённые правки: "+title(tab) : "Есть вкладки с несохранёнными правками.";
     const {response} = await dialog.showMessageBox(win,{type:"warning",message,
-        buttons:["Отмена","Не сохранять"],defaultId:0,cancelId:0,noLink:true});
-    return response === 1;
+        buttons:[tab ? "Сохранить" : "Сохранить всё","Не сохранять","Отмена"],defaultId:0,cancelId:2,noLink:true});
+    return response;
+}
+
+function readWorkspace(expression) {
+    if (!win || win.isDestroyed() || win.webContents.getURL() !== editorURL) throw new Error("Редактор недоступен.");
+    return win.webContents.executeJavaScript(expression);
+}
+function liveTab(id) {
+    if (!Number.isSafeInteger(id) || !documents.has(id)) return null;
+    return readWorkspace("workspaceTab("+id+")");
+}
+async function liveDirty() {
+    const ids = await readWorkspace("workspaceDirty()");
+    return ids.map(id=>documents.get(id)).filter(Boolean);
+}
+async function saveBatch(tabs) {
+    let count = 0;
+    for (const tab of tabs) {
+        try {
+            const live = await liveTab(tab.id);
+            if (!live) throw new Error("Вкладка недоступна.");
+            if (live.text === tab.text) continue;
+            if (!await saveDocument(tab,live.text)) return {count,warning:"Сохранение отменено: "+title(tab)};
+            count++;
+        } catch (error) { return {count,warning:title(tab)+": "+error.message}; }
+    }
+    return {count};
+}
+function batchMessage({count,warning}) {
+    return "Сохранено файлов: "+count+(warning ? ". "+warning : "");
 }
 
 function trusted(event) {
@@ -128,6 +157,41 @@ async function fileAction(action) {
     if (busy) return null;
     busy = true;
     try { return await action(); } finally { busy = false; }
+}
+
+async function saveDocument(current, text, as = false, selectedEncoding) {
+    if (selectedEncoding !== undefined && (as !== true || !formats.has(selectedEncoding))) throw new Error("Неизвестная кодировка.");
+    if (typeof text !== "string" || Buffer.byteLength(text) > textLimit || /\0|\r/.test(text)) throw new Error("Недопустимый текст.");
+    let file = current.file;
+    if (!file || as === true) {
+        const result = await dialog.showSaveDialog(win, {filters,defaultPath:file || "Без названия.md"});
+        if (result.canceled) return null;
+        file = result.filePath;
+    }
+    const target = path.join(await fs.realpath(path.dirname(file)), path.basename(file));
+    const same = samePath(current.file,target);
+    if ([...documents.values()].some(tab => tab!==current && samePath(tab.file,target))) {
+        throw new Error("Этот файл уже открыт в другой вкладке.");
+    }
+    const encoding = selectedEncoding ?? current.encoding;
+    if (same && current.eol === null && (text !== current.text || encoding !== current.encoding)) {
+        throw new Error("Смешанные окончания строк. Сохраните копию через «Сохранить как…».");
+    }
+    const eol = current.eol || "\n";
+    // Capture the exact on-disk bytes for both overwrite paths.
+    const expected = same ? current.original : await readFile(target, textLimit).catch(error => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+    });
+    const preserved = same && text === current.text && encoding === current.encoding;
+    const bytes = preserved ? current.original
+        : encode(text,encoding,eol);
+    if (bytes.length > textLimit) throw new Error("Размер файла превышает 4 МБ.");
+    await replaceFile(target, bytes, expected);
+    Object.assign(current,{text, encoding, eol:preserved ? current.eol : eol, file:target,
+        root:path.dirname(target),original:bytes,dirty:false,revision:++revision});
+    win.webContents.send("prism:saved",current.id,text);
+    return true;
 }
 
 function installIPC() {
@@ -176,7 +240,22 @@ function installIPC() {
     }));
     handle("close", id => fileAction(async () => {
         const tab = documents.get(id);
-        if (!tab || !await confirmDiscard(tab)) return null;
+        if (!tab) return null;
+        let live = await liveTab(id);
+        if (!live) throw new Error("Вкладка недоступна.");
+        if (live.text !== tab.text) {
+            const choice = await closeChoice(tab);
+            if (choice === 0) {
+                live = await liveTab(id);
+                if (!live || !await saveDocument(tab,live.text)) return null;
+                live = await liveTab(id);
+                if (!live || live.text !== tab.text) return {...state(),warning:"После сохранения появились новые правки. Вкладка оставлена открытой."};
+            } else if (choice !== 1) return null;
+        }
+        if (tab.file) {
+            closed.push({file:tab.file,encoding:tab.encoding,group:tab.group,restore:live.restore});
+            if (closed.length > tabLimit) closed.shift();
+        }
         const group = tab.group, order = members(group), index = order.indexOf(tab);
         documents.delete(id);
         if (selected[group] === id) {
@@ -190,6 +269,31 @@ function installIPC() {
         }
         startupError = undefined;
         return state();
+    }));
+    handle("reopen", () => fileAction(async () => {
+        while (closed.length) {
+            const entry = closed.at(-1);
+            try {
+                const real = await fs.realpath(entry.file);
+                const existing = [...documents.values()].find(tab=>samePath(tab.file,real));
+                if (existing) { closed.pop(); activate(existing); startupError=undefined; return state(); }
+                const group = groupExists(entry.group) ? entry.group : focus;
+                const initial = documents.get(selected[group]);
+                const replaceBlank = members(group).length === 1 && initial && !initial.file && !initial.dirty;
+                if (!replaceBlank && documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
+                const opened = await fromDisk(real,entry.encoding === "windows1251" ? entry.encoding : undefined);
+                if (replaceBlank && (await liveTab(initial.id))?.text === initial.text) documents.delete(initial.id);
+                else if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
+                closed.pop();
+                add({...opened,restore:entry.restore},group);
+                startupError = undefined;
+                return state();
+            } catch (error) {
+                if (error.code !== "ENOENT") throw error;
+                closed.pop();
+            }
+        }
+        return {...state(),warning:"Нет недавно закрытых файлов."};
     }));
     handle("open", (group,requested) => fileAction(async () => {
         if (!groupExists(group)) return null;
@@ -213,39 +317,13 @@ function installIPC() {
         return {...state(),warning:errors.join("; ")};
     }));
     handle("save", (id, text, as, selectedEncoding) => fileAction(async () => {
-        if (selectedEncoding !== undefined && (as !== true || !formats.has(selectedEncoding))) throw new Error("Неизвестная кодировка.");
-        if (typeof text !== "string" || Buffer.byteLength(text) > textLimit || /\0|\r/.test(text)) throw new Error("Недопустимый текст.");
-        const current = documents.get(id);
-        if (!current || selected[current.group] !== id) throw new Error("Активная вкладка изменилась.");
-        let file = current.file;
-        if (!file || as === true) {
-            const result = await dialog.showSaveDialog(win, {filters,defaultPath:file || "Без названия.md"});
-            if (result.canceled) return null;
-            file = result.filePath;
-        }
-        const target = path.join(await fs.realpath(path.dirname(file)), path.basename(file));
-        const same = samePath(current.file,target);
-        if ([...documents.values()].some(tab => tab!==current && samePath(tab.file,target))) {
-            throw new Error("Этот файл уже открыт в другой вкладке.");
-        }
-        const encoding = selectedEncoding ?? current.encoding;
-        if (same && current.eol === null && (text !== current.text || encoding !== current.encoding)) {
-            throw new Error("Смешанные окончания строк. Сохраните копию через «Сохранить как…».");
-        }
-        const eol = current?.eol || "\n";
-        // Capture the exact on-disk bytes for both overwrite paths.
-        const expected = same ? current.original : await readFile(target, textLimit).catch(error => {
-            if (error.code === "ENOENT") return null;
-            throw error;
-        });
-        const preserved = same && text === current.text && encoding === current.encoding;
-        const bytes = preserved ? current.original
-            : encode(text,encoding,eol);
-        if (bytes.length > textLimit) throw new Error("Размер файла превышает 4 МБ.");
-        await replaceFile(target, bytes, expected);
-        Object.assign(current,{text, encoding, eol:preserved ? current.eol : eol, file:target,
-            root:path.dirname(target),original:bytes,dirty:false,revision:++revision});
-        return state();
+        const tab = documents.get(id);
+        if (!tab || selected[tab.group] !== id) throw new Error("Активная вкладка изменилась.");
+        return await saveDocument(tab,text,as,selectedEncoding) ? state() : null;
+    }));
+    handle("saveAll", () => fileAction(async () => {
+        const result = await saveBatch(await liveDirty());
+        return {...state(),warning:batchMessage(result)};
     }));
     ipcMain.on("prism:dirty", (event, id, value) => {
         if (trusted(event) && typeof value === "boolean" && documents.has(id)) documents.get(id).dirty = value;
@@ -270,9 +348,11 @@ function installMenu() {
         {label:"Файл", submenu:[
             {label:"Новый",accelerator:"CmdOrCtrl+N",click:command("new")},
             {label:"Закрыть вкладку",accelerator:"CmdOrCtrl+W",click:command("close")},
+            {label:"Открыть последнюю закрытую вкладку",accelerator:"CmdOrCtrl+Shift+T",click:command("reopen")},
             {label:"Открыть…", accelerator:"CmdOrCtrl+O", click:command("open")},
             {label:"Открыть в Windows-1251…",click:command("open1251")},
             {label:"Сохранить", accelerator:"CmdOrCtrl+S", click:command("save")},
+            {label:"Сохранить всё", click:command("saveAll")},
             {label:"Сохранить как…", accelerator:"CmdOrCtrl+Shift+S", click:command("saveAs")},
             {label:"Сохранить как в кодировке",submenu:[
                 ["UTF-8","utf8"],["UTF-8 BOM","utf8bom"],["UTF-16 LE","utf16le"],["UTF-16 BE","utf16be"],["Windows-1251","windows1251"]
@@ -615,11 +695,23 @@ app.whenReady().then(async () => {
             if (target !== editorURL && target !== previewURL) event.preventDefault();
         });
         win.on("close", event => {
-            if (quitConfirmed || ![...documents.values()].some(tab => tab.dirty)) return;
+            if (quitConfirmed) return;
             event.preventDefault();
-            if (busy) return;
-            busy = true;
-            confirmDiscard().then(ok => { if (ok) { quitConfirmed = true; win.close(); } }).finally(() => { busy = false; });
+            fileAction(async () => {
+                const tabs = await liveDirty();
+                if (tabs.length) {
+                    const choice = await closeChoice();
+                    if (choice === 0) {
+                        const result = await saveBatch(await liveDirty());
+                        if (result.warning || (await liveDirty()).length) {
+                            win.webContents.send("prism:notice", batchMessage(result)+" Вкладки оставлены открытыми.",state());
+                            return;
+                        }
+                    } else if (choice !== 1) return;
+                }
+                quitConfirmed = true;
+                win.close();
+            }).catch(error=>win.webContents.send("prism:notice",error.message));
         });
         installMenu();
         await win.loadURL(editorURL);

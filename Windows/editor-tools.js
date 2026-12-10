@@ -5,10 +5,12 @@ function createEditorTools(scope,revealSource) {
     const $ = id => scope.querySelector("[data-ui="+id+"]");
     const gutter = $("gutter"), form = $("find-bar"), query = $("query"), replacement = $("replacement");
     const result = $("find-result");
+    const rectangle = createRectangle();
     let showNumbers = false;
     let lastText, lineCount = 1;
 
     function refresh() {
+        rectangle.draw(editor);
         gutter.hidden = !showNumbers;
         if (!showNumbers || !editor?.clientHeight) return;
         if (lastText !== editor.value) {
@@ -30,6 +32,7 @@ function createEditorTools(scope,revealSource) {
     }
 
     function replace(start, end, text, select = false) {
+        rectangle.clear(editor);
         if (editor.value.slice(start,end) === text) return;
         editor.focus();
         editor.setSelectionRange(start,end);
@@ -51,9 +54,10 @@ function createEditorTools(scope,revealSource) {
     function showColumnEditor() {
         const input = editor;
         const original = input.value, start = input.selectionStart, end = input.selectionEnd;
+        const block = rectangle.selection(input);
         const from = lineStart(original,start);
         const to = start === end ? original.length : lineEnd(original,end-1,false);
-        const rows = original.slice(from,to).split("\n");
+        const rows = block ? block.ranges : original.slice(from,to).split("\n");
         const dialog = document.createElement("dialog");
         dialog.className = "column-dialog";
         dialog.setAttribute("aria-label","Редактор столбца");
@@ -66,14 +70,14 @@ function createEditorTools(scope,revealSource) {
             + '<label>Заполнение <select name="pad"><option value="">Без заполнения</option><option value="0">Нулями</option><option value=" ">Пробелами</option></select></label>'
             + '</div><p role="alert"></p><div class="column-actions"><button type="submit" value="text">Вставить текст</button>'
             + '<button type="submit" value="numbers">Вставить числа</button><button type="button" value="cancel">Отмена</button></div></form>';
-        dialog.querySelector("p").textContent = "Строк: "+rows.length+". Короткие строки дополняются пробелами.";
+        dialog.querySelector("p").textContent = (block ? "Прямоугольное выделение. Строк: " : "Строк: ")+rows.length+". Короткие строки дополняются пробелами.";
         dialog.addEventListener("close",()=>{ dialog.remove(); if (input.isConnected && !input.hidden) input.focus(); },{once:true});
         dialog.querySelector('[value=cancel]').addEventListener("click",()=>dialog.close());
         dialog.querySelector("form").addEventListener("submit",event=>{
             event.preventDefault();
             const error = dialog.querySelector("[role=alert]");
             try {
-                if (editor !== input || input.value !== original || !input.isConnected) {
+                if (editor !== input || input.value !== original || !input.isConnected || (block && rectangle.selection(input) !== block)) {
                     throw Error("Документ изменился. Откройте редактор столбца снова.");
                 }
                 const data = new FormData(event.currentTarget);
@@ -82,7 +86,7 @@ function createEditorTools(scope,revealSource) {
                 const values = event.submitter?.value === "numbers"
                     ? columnSequence(data.get("initial"),data.get("step"),data.get("repeats"),Number(data.get("radix")),data.get("pad"),rows.length)
                     : Array(rows.length).fill(literal);
-                const change = columnEdit(original,from,start,rows,values);
+                const change = block ? rectangleEdit(original,rows,values) : columnEdit(original,from,start,rows,values);
                 dialog.close();
                 revealSource();
                 replace(change.from,change.to,change.text);
@@ -102,6 +106,7 @@ function createEditorTools(scope,revealSource) {
     }
 
     function openFind() {
+        rectangle.clear(editor);
         revealSource();
         form.hidden = false;
         const selected = editor.value.slice(editor.selectionStart,editor.selectionEnd);
@@ -126,6 +131,7 @@ function createEditorTools(scope,revealSource) {
         }
         target ??= backward ? last : first;
         if (!target) { result.textContent = "Нет совпадений"; return; }
+        rectangle.clear(editor);
         editor.focus();
         editor.setSelectionRange(target[0],target[1]);
         const line = editor.value.slice(0,target[0]).split("\n").length-1;
@@ -171,6 +177,7 @@ function createEditorTools(scope,revealSource) {
     function setEditor(input) {
         if (editor !== input) {
             observer.disconnect();
+            rectangle.detach(editor);
             editor?.removeEventListener("keydown",escape);
             editor?.removeEventListener("scroll",refresh);
             editor?.removeEventListener("input",refresh);
@@ -180,6 +187,7 @@ function createEditorTools(scope,revealSource) {
                 editor.addEventListener("scroll",refresh);
                 editor.addEventListener("input",refresh);
                 observer.observe(editor);
+                rectangle.attach(editor);
             }
             result.textContent = "";
         }
@@ -190,6 +198,161 @@ function createEditorTools(scope,revealSource) {
         if (editor) actions[name]();
         return true;
     }};
+}
+
+const columnGraphemes = new Intl.Segmenter(undefined,{granularity:"grapheme"});
+const rectangleLimit = 512, rectangleColumnLimit = 65536;
+
+function rectangleBoundary(row,goal,trailing,tabWidth) {
+    let column=0, offset=0;
+    for (const {segment} of columnGraphemes.segment(row)) {
+        if (column>=goal) break;
+        const next=column+(segment==="\t"?tabWidth-column%tabWidth:1);
+        if (next>goal && !trailing) break;
+        column=next;
+        offset+=segment.length;
+    }
+    return {column,offset};
+}
+
+function createRectangle() {
+    // One overlay per pane, but the live rectangle belongs to the textarea/document.
+    const states=new WeakMap(), metrics=document.createElement("canvas").getContext("2d");
+    const overlay=document.createElement("div");
+    overlay.className="rectangle-selection";
+    overlay.hidden=true;
+    overlay.setAttribute("aria-hidden","true");
+    document.querySelector("#buffers").append(overlay);
+    let drag, frame=0;
+    function selection(input) {
+        const state=input && states.get(input);
+        return state?.original===input?.value ? state : null;
+    }
+    function clear(input) { if(input) states.delete(input); overlay.hidden=true; }
+    function geometry(input) {
+        const css=getComputedStyle(input), box=input.getBoundingClientRect();
+        metrics.font=css.fontSize+" "+css.fontFamily;
+        return {box, left:parseFloat(css.paddingLeft)-input.scrollLeft,
+            top:parseFloat(css.paddingTop)-input.scrollTop, line:parseFloat(css.lineHeight),
+            unit:metrics.measureText(" ").width, tabWidth:parseInt(css.tabSize,10)||4};
+    }
+    function columns(row,goal,g,hit=false) {
+        let column=0,x=0;
+        for(const {segment} of columnGraphemes.segment(row)) {
+            if(hit ? column>=rectangleColumnLimit : column>=goal) break;
+            const tab=segment==="\t";
+            const tabPixels=g.unit*g.tabWidth;
+            const width=tab ? tabPixels-(x%tabPixels) : metrics.measureText(segment).width;
+            const steps=tab ? g.tabWidth-column%g.tabWidth : 1;
+            const delta=hit ? (goal-x)/width : (goal-column)/steps;
+            if(delta<1 && width>0) return hit ? column+Math.max(0,Math.round(delta*steps)) : x+Math.max(0,delta)*width;
+            x+=width; column+=steps;
+        }
+        return hit ? column+Math.max(0,Math.round((goal-x)/g.unit)) : x+Math.max(0,goal-column)*g.unit;
+    }
+    function point(input,pointX,pointY,rows,g) {
+        const row=Math.min(rows.length-1,Math.max(0,Math.floor((pointY-g.box.top-g.top)/g.line)));
+        return {row,column:Math.min(rectangleColumnLimit,columns(rows[row],Math.max(0,pointX-g.box.left-g.left),g,true))};
+    }
+    function draw(input) {
+        const state=selection(input);
+        if(!state || input.hidden || !input.clientWidth) {overlay.hidden=true; return;}
+        const g=geometry(input);
+        Object.assign(overlay.style,{left:g.box.left+"px",top:g.box.top+"px",width:input.clientWidth+"px",height:input.clientHeight+"px"});
+        const bars=[];
+        const first=Math.max(0,Math.floor(-g.top/g.line)), last=Math.ceil((input.clientHeight-g.top)/g.line);
+        for(const range of state.ranges) {
+            if(range.row<first || range.row>=last) continue;
+            const row=state.rows[range.row];
+            const left=g.left+columns(row,range.left,g), right=g.left+columns(row,range.right,g);
+            if(right<0 || left>=input.clientWidth) continue;
+            const bar=document.createElement("span");
+            Object.assign(bar.style,{left:left+"px",top:(g.top+range.row*g.line)+"px",width:Math.max(2,right-left)+"px",height:g.line+"px"});
+            bars.push(bar);
+        }
+        overlay.replaceChildren(...bars);
+        overlay.hidden=bars.length===0;
+    }
+    function update(input,x,y) {
+        const {anchor,rows,starts,original}=drag, g=geometry(input);
+        const end=point(input,x,y,rows,g);
+        end.row=Math.max(anchor.row-rectangleLimit+1,Math.min(anchor.row+rectangleLimit-1,end.row));
+        const left=Math.min(anchor.column,end.column),right=Math.max(anchor.column,end.column);
+        const ranges=[];
+        for(let i=Math.min(anchor.row,end.row);i<=Math.max(anchor.row,end.row);i++){
+            const row=rows[i], a=rectangleBoundary(row,left,false,g.tabWidth);
+            const b=left===right ? a : rectangleBoundary(row,right,true,g.tabWidth);
+            ranges.push({row:i,at:starts[i]+a.offset,remove:b.offset-a.offset,
+                left:a.offset===row.length?left:a.column,right:b.offset===row.length?Math.max(right,b.column):b.column,
+                padding:a.offset===row.length?Math.max(0,left-a.column):0});
+        }
+        states.set(input,{original,rows,ranges});
+        draw(input);
+    }
+    function stop(input) {
+        if(drag?.input!==input) return;
+        const id=drag.id;
+        drag=null;
+        cancelAnimationFrame(frame);
+        if(input.hasPointerCapture(id)) input.releasePointerCapture(id);
+    }
+    function autoscroll() {
+        const {input,x,y}=drag, {left,right,top,bottom}=input.getBoundingClientRect();
+        const delta=(value,min,max)=>Math.max(-45,Math.min(45,value<min?value-min:value>max?value-max:0));
+        const dx=delta(x,left,right), dy=delta(y,top,bottom);
+        if(dx || dy) {input.scrollBy(dx,dy); update(input,x,y);}
+        frame=requestAnimationFrame(autoscroll);
+    }
+    function down(event) {
+        const input=event.currentTarget;
+        if(!event.altKey || event.button!==0) {clear(input); return;}
+        event.preventDefault();
+        input.focus();
+        const original=input.value, rows=original.split("\n");
+        let offset=0;
+        const starts=rows.map(row=>{const start=offset; offset+=row.length+1; return start;});
+        const g=geometry(input), anchor=point(input,event.clientX,event.clientY,rows,g);
+        const start=starts[anchor.row]+rectangleBoundary(rows[anchor.row],anchor.column,false,g.tabWidth).offset;
+        input.setSelectionRange(start,start);
+        drag={input,anchor,rows,starts,original,id:event.pointerId,x:event.clientX,y:event.clientY};
+        input.setPointerCapture(event.pointerId);
+        update(input,drag.x,drag.y);
+        frame=requestAnimationFrame(autoscroll);
+    }
+    function move(event) {
+        if(drag?.id!==event.pointerId) return;
+        drag.x=event.clientX; drag.y=event.clientY;
+        update(event.currentTarget,drag.x,drag.y);
+    }
+    function up(event) {if(drag?.id===event.pointerId) stop(event.currentTarget);}
+    function edit(event) {stop(event.currentTarget); clear(event.currentTarget);}
+    function key(event) {
+        const input=event.currentTarget;
+        if(!selection(input) || ["Alt","Control","Shift","Meta"].includes(event.key) || (event.altKey && event.key.toLowerCase()==="c")) return;
+        if(event.key==="Escape") event.preventDefault();
+        edit(event);
+    }
+    const listeners={pointerdown:down,pointermove:move,pointerup:up,pointercancel:up,lostpointercapture:up,input:edit,keydown:key};
+    return {draw,clear,selection,attach(input) {
+        for(const [name,fn] of Object.entries(listeners)) input.addEventListener(name,fn);
+    },detach(input) {
+        if(!input) return;
+        stop(input);
+        for(const [name,fn] of Object.entries(listeners)) input.removeEventListener(name,fn);
+    }};
+}
+
+function rectangleEdit(original,ranges,values) {
+    const encoder=new TextEncoder(), sizes=new Map();
+    let budget=4*1024*1024-encoder.encode(original).length;
+    ranges.forEach(({at,remove,padding},i)=>{
+        const value=values[i];
+        if(!value || /[\0\r\n\v\f\u0085\u2028\u2029]/.test(value)) throw Error("Введите непустую строку без переносов.");
+        if(!sizes.has(value)) sizes.set(value,encoder.encode(value).length);
+        budget+=encoder.encode(original.slice(at,at+remove)).length-padding-sizes.get(value);
+    });
+    if(budget<0) throw Error("После вставки документ превысит 4 МБ.");
+    return spliceColumnEdits(original,ranges.map(({at,remove,padding},i)=>({at,remove,text:" ".repeat(padding)+values[i]})));
 }
 
 function lineStart(text,at) { return at===0 ? 0 : text.lastIndexOf("\n",at-1)+1; }
@@ -222,17 +385,16 @@ function columnSequence(initial,step,repeats,radix,pad,rows) {
     return values.map(value=>pad==="0" && value.startsWith("-") ? "-"+value.slice(1).padStart(width-1,"0") : value.padStart(width,pad));
 }
 function columnEdit(original,from,caret,rows,values) {
-    const segmenter=new Intl.Segmenter(undefined,{granularity:"grapheme"});
     const step=(column,grapheme)=>column+(grapheme==="\t"?4-column%4:1);
     let column=0;
-    for (const {segment} of segmenter.segment(original.slice(from,caret))) column=step(column,segment);
+    for (const {segment} of columnGraphemes.segment(original.slice(from,caret))) column=step(column,segment);
     const encoder=new TextEncoder(), sizes=new Map();
     let budget=4*1024*1024-encoder.encode(original).length, offset=from;
     const changes=rows.map((row,index)=>{
         const value=values[index];
         if (!value || /[\0\r\n\v\f\u0085\u2028\u2029]/.test(value)) throw Error("Введите непустую строку без переносов.");
         let local=0,display=0,after=0;
-        for (const {segment} of segmenter.segment(row)) {
+        for (const {segment} of columnGraphemes.segment(row)) {
             if (display===column) break;
             const next=step(display,segment);
             if (next>column) {after=next-column; break;}
@@ -246,6 +408,9 @@ function columnEdit(original,from,caret,rows,values) {
         offset+=row.length+1;
         return change;
     });
+    return spliceColumnEdits(original,changes);
+}
+function spliceColumnEdits(original,changes) {
     let cursor=changes[0].at;
     const parts=[];
     for (const change of changes) {

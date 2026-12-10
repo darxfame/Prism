@@ -2,7 +2,7 @@
 
 const $ = id => document.getElementById(id);
 const previewOrigin = "prism://preview", workspace = $("workspace"), divider = $("workspace-divider");
-const openButton = $("open"), saveButton = $("save"), rulerButton = $("ruler-toggle"), numbers = $("numbers");
+const openButton = $("open"), saveButton = $("save"), saveAllButton = $("save-all"), rulerButton = $("ruler-toggle"), numbers = $("numbers");
 const outline = $("outline"), status = $("status"), docs = new Map(), zoom = createWorkspaceZoom();
 const modes = [...document.querySelectorAll("button[data-view]")];
 const groupTemplate = $("group-template");
@@ -204,6 +204,20 @@ function dirty(doc) {
         document.title="Prism · "+doc.label.textContent;
     }
 }
+function workspaceDirty() {
+    return [...docs.values()].filter(doc=>doc.savedText!==undefined && doc.input.value!==doc.savedText).map(doc=>doc.id);
+}
+function workspaceTab(id) {
+    const doc=docs.get(id);
+    return doc && {text:doc.input.value,restore:{view:doc.view,start:doc.input.selectionStart,end:doc.input.selectionEnd}};
+}
+window.prism.onSaved((id,text)=>{
+    const doc=docs.get(id);
+    if (!doc) return;
+    doc.savedText=text;
+    dirty(doc);
+});
+window.prism.onNotice((text,state)=>{if (state) accept(state,false); status.textContent=text;});
 function makeDocument(item) {
     const input=editorTemplate.cloneNode(false);
     input.dataset.document=item.id;
@@ -264,7 +278,13 @@ function accept(state,takeFocus) {
     state.groups.forEach((data,index)=>{
         const doc=data ? docs.get(data.id) : null;
         if (doc) {
-            if (doc.savedText===undefined) doc.input.value=data.text;
+            if (doc.savedText===undefined) {
+                doc.input.value=data.text;
+                if (data.restore) {
+                    doc.view=data.restore.view;
+                    doc.input.setSelectionRange(data.restore.start,data.restore.end);
+                }
+            }
             doc.savedText=data.text;
             doc.revision=data.revision;
             doc.markdown=data.markdown;
@@ -283,13 +303,13 @@ function accept(state,takeFocus) {
 async function fileAction(action,takeFocus = false,done = "") {
     if (operation) return;
     operation = true;
-    openButton.disabled = saveButton.disabled = true;
+    openButton.disabled = saveButton.disabled = saveAllButton.disabled = true;
     try {
         const result=await action();
         if (result?.error) {status.textContent=result.error; return;}
         if (result) {accept(result,takeFocus); status.textContent=result.warning || done;}
     } catch (error) {status.textContent=error.message;}
-    finally {operation=false; openButton.disabled=saveButton.disabled=false;}
+    finally {operation=false; openButton.disabled=saveButton.disabled=saveAllButton.disabled=false;}
 }
 const open = format=>fileAction(()=>window.prism.open(focused,format),true);
 function command(name) {
@@ -300,6 +320,8 @@ function command(name) {
     else if (name==="new") fileAction(()=>window.prism.create(focused),true);
     else if (name==="split") fileAction(window.prism.split,true);
     else if (name==="move" && doc) fileAction(()=>window.prism.move(doc.id),true);
+    else if (name==="saveAll") fileAction(window.prism.saveAll);
+    else if (name==="reopen") fileAction(window.prism.reopen,true);
     else if (name==="close" && doc) fileAction(()=>window.prism.close(doc.id),true);
     else if (doc && (name==="save" || name==="saveAs" || name.startsWith("encoding:"))) {
         const text=doc.input.value;
@@ -315,10 +337,13 @@ function updateNumbers() {
     numbers.setAttribute("aria-pressed",String(showNumbers));
     groups.forEach(group=>{group.editing.setNumbers(showNumbers); group.positionEditor();});
 }
-for (const [id,name] of [["open","open"],["new","new"],["save","save"],["workspace-split","split"],
+for (const [id,name] of [["open","open"],["new","new"],["save","save"],["save-all","saveAll"],["workspace-split","split"],
     ["workspace-move","move"],["find","find"],["column-editor","columnEditor"],["numbers","numbers"],["ruler-toggle","rulers"]]) {
     $(id).addEventListener("click",()=>command(name));
 }
+saveAllButton.addEventListener("mousedown",event=>{
+    if (document.activeElement?.matches("textarea[data-document]")) event.preventDefault();
+});
 for (const button of modes) button.addEventListener("click",()=>{
     groups[focused].changeMode(button.dataset.view); updateHeader();
 });

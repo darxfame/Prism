@@ -75,5 +75,5 @@ jobs:
           else
             gh release create "$PRISM_RELEASE_TAG" "${assets[@]}" --verify-tag --latest --generate-notes \
                 --title "Prism $PRISM_RELEASE_TAG" \
-                --notes $'**Windows 10/11 x64:** скачайте Prism-Windows-x64.exe. Переносимый EXE без Authenticode-подписи. Ctrl+колесо или кнопки на изображении меняют его масштаб в предпросмотре.\n\n**macOS Apple Silicon:** скачайте Prism-macOS-arm64.zip. Сборка подписана собственным сертификатом Prism; macOS может запросить подтверждение первого запуска.'
+                --notes $'**Windows 10/11 x64:** скачайте Prism-Windows-x64.exe. Переносимый EXE без Authenticode-подписи.\n\n**macOS Apple Silicon:** скачайте Prism-macOS-arm64.zip. Сборка подписана собственным сертификатом Prism; macOS может запросить подтверждение первого запуска.'$'\n\n[Журнал изменений](https://github.com/darxfame/Prism/blob/'"$PRISM_RELEASE_TAG"$'/CHANGELOG.md)'
           fi
