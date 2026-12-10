@@ -128,7 +128,7 @@ async function saveBatch(tabs) {
     for (const tab of tabs) {
         try {
             const live = await liveTab(tab.id);
-            if (!live) throw new Error("Вкладка недоступна.");
+            if (!live?.initialized) throw new Error("Вкладка недоступна.");
             if (live.text === tab.text) continue;
             if (!await saveDocument(tab,live.text)) return {count,warning:"Сохранение отменено: "+title(tab)};
             count++;
@@ -243,13 +243,14 @@ function installIPC() {
         if (!tab) return null;
         let live = await liveTab(id);
         if (!live) throw new Error("Вкладка недоступна.");
-        if (live.text !== tab.text) {
+        if (live.initialized && live.text !== tab.text) {
             const choice = await closeChoice(tab);
             if (choice === 0) {
                 live = await liveTab(id);
-                if (!live || !await saveDocument(tab,live.text)) return null;
+                if (!live?.initialized) throw new Error("Вкладка недоступна.");
+                if (!await saveDocument(tab,live.text)) return null;
                 live = await liveTab(id);
-                if (!live || live.text !== tab.text) return {...state(),warning:"После сохранения появились новые правки. Вкладка оставлена открытой."};
+                if (!live?.initialized || live.text !== tab.text) return {...state(),warning:"После сохранения появились новые правки. Вкладка оставлена открытой."};
             } else if (choice !== 1) return null;
         }
         if (tab.file) {

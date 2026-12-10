@@ -209,7 +209,10 @@ function workspaceDirty() {
 }
 function workspaceTab(id) {
     const doc=docs.get(id);
-    return doc && {text:doc.input.value,restore:{view:doc.view,start:doc.input.selectionStart,end:doc.input.selectionEnd}};
+    if (!doc) return null;
+    // A background tab from multi-open has an empty placeholder until first activation.
+    if (doc.savedText === undefined) return {initialized:false};
+    return {initialized:true,text:doc.input.value,restore:{view:doc.view,start:doc.input.selectionStart,end:doc.input.selectionEnd}};
 }
 window.prism.onSaved((id,text)=>{
     const doc=docs.get(id);
