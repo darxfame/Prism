@@ -2,6 +2,11 @@
 const editorOrigin = "prism://editor";
 let revision = 0, request = 0, documentId = 0;
 Object.defineProperty(window,"prismPreviewContext",{value:() => ({revision,documentId})});
+let tableSizes=new Map();
+Object.defineProperty(window,"prismTableDimensions",{value:()=>{
+    const context={revision,documentId};
+    return {sizes:tableSizes,save:(key,value)=>parent.postMessage({kind:"tableDimensions",key,value,...context},editorOrigin)};
+}});
 const pending = new Map();
 // Keep the API shared with the macOS WebKit preview without giving this frame native IPC.
 Object.defineProperty(window, "webkit", {value:{messageHandlers:{
@@ -22,7 +27,8 @@ window.addEventListener("message", event => {
     if (event.source !== parent || event.origin !== editorOrigin || !event.data) return;
     const message = event.data;
     if (message.kind === "render") {
-        if (revision !== message.revision) lastText = undefined;
+        if (revision!==message.revision || documentId!==message.documentId) lastText=undefined;
+        if (message.text!==lastText) tableSizes=new Map(message.tableSizes);
         revision = message.revision;
         if (documentId !== message.documentId) window.scrollTo(0,0);
         documentId = message.documentId;

@@ -272,17 +272,48 @@ markdownRenderer.core.ruler.push("preview_metadata", state => {
 const resizedTables = new Map();
 let tableResizeObservers = [];
 
+function tableSourceKey(table) {
+    const first=Number(table.dataset.firstLine), last=Number(table.dataset.lastLine);
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first<0 || first>=last || last>sourceLines.length) return null;
+    // Ignore absolute line numbers: unrelated edits above a table must not change its identity.
+    let a=2166136261,b=0x9e3779b9;
+    for (let i=first;i<last;i++) {
+        const line=sourceLines[i];
+        for (let j=0;j<=line.length;j++) {
+            const code=j===line.length ? 10 : line.charCodeAt(j);
+            a=Math.imul(a^code,16777619);
+            b=Math.imul(b^code,0x85ebca6b);
+        }
+    }
+    return (a>>>0).toString(16).padStart(8,"0")+(b>>>0).toString(16).padStart(8,"0");
+}
+
 function installTableResizers() {
-    const occurrences = new Map();
-    for (const table of content.querySelectorAll("table")) {
+    const bridge=window.prismTableDimensions?.();
+    const cache=bridge?.sizes ?? resizedTables;
+    function remember(key,value) {
+        if (value) {
+            if (!cache.has(key) && cache.size>=64) cache.delete(cache.keys().next().value);
+            cache.set(key,value);
+        } else cache.delete(key);
+        bridge?.save(key,value);
+    }
+    const tables=Array.from(content.querySelectorAll("table"),table=>[table,tableSourceKey(table)]);
+    const counts=new Map();
+    for (const [,key] of tables) counts.set(key,(counts.get(key) ?? 0)+1);
+    for (const [table,identity] of tables) {
         const headers = Array.from(table.tHead?.rows[0]?.cells || []);
         const rows = Array.from(table.rows);
         if (!headers.length) continue;
-        const title = JSON.stringify([window.prismPreviewContext?.().documentId, ...headers.map(cell => cell.textContent)]);
-        const occurrence = occurrences.get(title) || 0;
-        occurrences.set(title, occurrence + 1);
-        const key = title + occurrence;
-        const saved = resizedTables.get(key) || { widths: null, heights: [] };
+        // Exact duplicates have no safe identity across edits; do not hand one table's sizes to another.
+        if (identity && counts.get(identity)>1 && cache.has(identity)) remember(identity,null);
+        const key=identity && counts.get(identity)===1 ? identity : null;
+        const prior=key && cache.get(key);
+        const savedWidths=prior?.widths?.length===headers.length ? prior.widths : null;
+        const saved={widths:savedWidths,heights:prior?.heights?.slice() ?? []};
+        const persist=()=>{
+            if (key) remember(key,{widths:saved.widths?.length<=128 ? saved.widths.slice() : null,heights:saved.heights.slice(0,512)});
+        };
         const wrapper = document.createElement("div");
         wrapper.className = "table-scroll";
         table.before(wrapper);
@@ -317,6 +348,7 @@ function installTableResizers() {
             const position = event => column ? event.clientX + wrapper.scrollLeft : event.clientY + window.scrollY;
             const finish = () => {
                 if (!drag) return;
+                if (drag.changed) persist();
                 drag = null;
                 delete handle.dataset.dragging;
                 if (currentAnchor) alignPreview(currentAnchor);
@@ -329,15 +361,19 @@ function installTableResizers() {
                 handle.dataset.dragging = "";
             });
             handle.addEventListener("pointermove", event => {
-                if (drag?.id === event.pointerId) resize(drag.size, position(event) - drag.start);
+                if (drag?.id !== event.pointerId) return;
+                const delta=position(event)-drag.start;
+                if (delta || drag.changed) resize(drag.size,delta);
+                drag.changed ||= delta!==0;
             });
-            handle.addEventListener("lostpointercapture", finish);
+            for (const event of ["pointerup","pointercancel","lostpointercapture"]) handle.addEventListener(event,finish);
             handle.addEventListener("keydown", event => {
                 const increase = column ? "ArrowRight" : "ArrowDown";
                 const decrease = column ? "ArrowLeft" : "ArrowUp";
                 if (event.key !== increase && event.key !== decrease) return;
                 event.preventDefault();
                 resize(measure(), (event.key === increase ? 1 : -1) * (event.shiftKey ? 24 : 8));
+                persist();
                 if (currentAnchor) alignPreview(currentAnchor);
             });
             return handle;
@@ -351,10 +387,9 @@ function installTableResizers() {
                 const next = startingWidths.slice();
                 const style = getComputedStyle(cell);
                 const minimum = parseFloat(style.minWidth) + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
-                next[index] = Math.max(minimum, startingWidths[index] + delta);
+                next[index] = Math.min(16384,Math.max(minimum || 0, startingWidths[index] + delta));
                 setWidths(next);
                 saved.widths = next;
-                resizedTables.set(key, saved);
                 updateHandles();
             }
         ));
@@ -362,10 +397,9 @@ function installTableResizers() {
             "row", "Высота строки " + (index + 1), () => row.getBoundingClientRect().height,
             (height, delta) => {
                 // A table row's CSS height is a minimum; wrapped content is never clipped.
-                const next = Math.max(0, Math.round(height + delta));
+                const next = Math.min(16384,Math.max(0, Math.round(height + delta)));
                 row.style.height = next + "px";
                 saved.heights[index] = next;
-                resizedTables.set(key, saved);
                 updateHandles();
             }
         ));

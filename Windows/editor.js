@@ -37,7 +37,8 @@ function createGroup(node,index) {
         if (!ready || !active?.markdown || node.hidden) return;
         const input = active.input;
         toPreview({kind:"render",text:input.value,revision:active.revision,documentId:active.id,
-            anchor:["split","stack"].includes(shell.dataset.view) ? caret(input) : null,outline:rebuild});
+            anchor:["split","stack"].includes(shell.dataset.view) ? caret(input) : null,outline:rebuild,
+            tableSizes:[...active.tableSizes]});
     }
     function sync(rebuild = false) {
         clearTimeout(timer);
@@ -99,7 +100,9 @@ function createGroup(node,index) {
         if (msg.kind === "focus") { focusGroup(index); return; }
         if (msg.kind === "zoomWheel" && (msg.delta===-1 || msg.delta===1)) { zoom.wheel(msg.delta); return; }
         if (!active?.markdown || msg.revision !== active.revision) return;
-        if (msg.kind === "outline" && Array.isArray(msg.items)) {
+        if (msg.kind === "tableDimensions") {
+            if (msg.documentId===active.id) savePreviewTableSize(active.tableSizes,msg.key,msg.value);
+        } else if (msg.kind === "outline" && Array.isArray(msg.items)) {
             readings = msg.items.filter(item => typeof item.title === "string" && Number.isInteger(item.depth)
                 && Number.isInteger(item.line) && item.line>=0);
             if (focused===index) updateOutline();
@@ -261,6 +264,16 @@ window.prism.onSaved((id,text)=>{
     dirty(doc);
 });
 window.prism.onNotice((text,state)=>{if (state) accept(state,false); status.textContent=text;});
+function savePreviewTableSize(sizes,key,value) {
+    if (typeof key!=="string" || !/^[0-9a-f]{16}$/.test(key)) return;
+    if (value===null) { sizes.delete(key); return; }
+    const bounds=(list,max)=>Array.isArray(list) && list.length<=max &&
+        list.every(size=>Number.isFinite(size) && size>=0 && size<=16384);
+    if (!value || !bounds(value.heights,512) || (value.widths!==null && !bounds(value.widths,128))) return;
+    if (!sizes.has(key) && sizes.size>=64) sizes.delete(sizes.keys().next().value);
+    sizes.set(key,{widths:value.widths,heights:value.heights});
+}
+
 function makeDocument(item) {
     const input=editorTemplate.cloneNode(false);
     input.dataset.document=item.id;
@@ -269,7 +282,7 @@ function makeDocument(item) {
     const tab=document.createElement("div"), label=document.createElement("button"), close=document.createElement("button");
     tab.className="tab"; close.textContent="×";
     tab.append(label,close);
-    const doc={id:item.id,input,tab,label,close,name:item.name,group:item.group,view:"split"};
+    const doc={id:item.id,input,tab,label,close,name:item.name,group:item.group,view:"split",tableSizes:new Map()};
     label.draggable=true;
     label.addEventListener("dragstart",event=>{
         if (!grouped) { event.preventDefault(); return; }
