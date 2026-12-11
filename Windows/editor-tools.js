@@ -5,7 +5,7 @@ function createEditorTools(scope,revealSource) {
     const $ = id => scope.querySelector("[data-ui="+id+"]");
     const gutter = $("gutter"), form = $("find-bar"), query = $("query"), replacement = $("replacement");
     const result = $("find-result");
-    const rectangle = createRectangle();
+    const rectangle = createRectangle(onRectangleClipboard);
     let showNumbers = false;
     let lastText, starts = [];
     function sourceStarts() {
@@ -210,6 +210,40 @@ function createEditorTools(scope,revealSource) {
         }
     }
 
+    async function onRectangleClipboard(input,operation,clipboardData) {
+        const state=rectangle.selection(input);
+        if (!state || input!==editor) return;
+        const {original,ranges}=state;
+        try {
+            let values;
+            if (operation==="paste") {
+                const response=clipboardData ? {text:clipboardData.getData("text/plain")} : await window.prism.textClipboard();
+                if (response?.error) throw Error(response.error);
+                if (!response?.text) return;
+                const lines=response.text.replace(/\r\n?/g,"\n").split("\n");
+                if (lines.length===ranges.length+1 && lines.at(-1)==="") lines.pop();
+                if (lines.length!==1 && lines.length!==ranges.length) throw Error("Число строк в буфере должно совпадать с выделением.");
+                values=lines.length===1 ? Array(ranges.length).fill(lines[0]) : lines;
+            } else {
+                if (!ranges.some(range=>range.remove)) return;
+                const text=ranges.map(({at,remove})=>original.slice(at,at+remove)).join("\n");
+                if (clipboardData) clipboardData.setData("text/plain",text);
+                else {
+                    const response=await window.prism.textClipboard(text);
+                    if (response?.error) throw Error(response.error);
+                }
+                if (operation==="copy") return;
+                values=Array(ranges.length).fill("");
+            }
+            if (input!==editor || input!==document.activeElement || rectangle.selection(input)!==state) {
+                throw Error("Текст или выделение изменились. Повторите команду.");
+            }
+            const edit=rectangleEdit(original,ranges,values,true);
+            replacePreservingLines(edit.from,edit.to,edit.text);
+            input.setSelectionRange(edit.start,edit.start);
+        } catch (error) { notice(error.message); }
+    }
+
     function setMarks(marks) {
         if (marks.size>bookmarkLimit) { notice("Лимит: 10 000 закладок в документе."); return; }
         lineBookmarks.set(editor,{marks,text:editor.value,undo:[],redo:[]});
@@ -245,10 +279,10 @@ function createEditorTools(scope,revealSource) {
         try {
             if (command==="copy" || command==="cut") {
                 const text=[...state.marks].sort((a,b)=>a-b).map(at=>before.slice(at,lineEnd(before,at,false))).join("\n");
-                const response=await window.prism.bookmarkClipboard(text);
+                const response=await window.prism.textClipboard(text);
                 if (response?.error) throw Error(response.error);
             } else if (command==="paste") {
-                const response=await window.prism.bookmarkClipboard();
+                const response=await window.prism.textClipboard();
                 if (response?.error) throw Error(response.error);
                 clip=response?.text?.replace(/\r\n?|\r/g,"\n");
                 if (!clip) return;
@@ -389,7 +423,7 @@ function rectangleBoundary(row,goal,trailing,tabWidth) {
     return {column,offset};
 }
 
-function createRectangle() {
+function createRectangle(onClipboard) {
     // One overlay per pane, but the live rectangle belongs to the textarea/document.
     const metrics=document.createElement("canvas").getContext("2d");
     const overlay=document.createElement("div");
@@ -532,8 +566,21 @@ function createRectangle() {
     }
     function up(event) {if(drag?.id===event.pointerId) stop(event.currentTarget);}
     function edit(event) {stop(event.currentTarget); clear(event.currentTarget);}
+    function clipboardEvent(event) {
+        const input=event.currentTarget;
+        if (!selection(input) || !event.clipboardData) return;
+        event.preventDefault();
+        onClipboard(input,event.type,event.clipboardData);
+    }
+    const clipboardKeys = {KeyC:"copy",KeyX:"cut",KeyV:"paste"};
     function key(event) {
         const input=event.currentTarget;
+        const clipboardCommand=clipboardKeys[event.code];
+        if (selection(input) && clipboardCommand && (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+            event.preventDefault();
+            if (!event.repeat) onClipboard(input,clipboardCommand);
+            return;
+        }
         if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.isComposing && rectangleKeys.has(event.key)) {
             event.preventDefault();
             stop(input);
@@ -544,7 +591,8 @@ function createRectangle() {
         if(event.key==="Escape") event.preventDefault();
         edit(event);
     }
-    const listeners={pointerdown:down,pointermove:move,pointerup:up,pointercancel:up,lostpointercapture:up,input:edit,keydown:key};
+    const listeners={pointerdown:down,pointermove:move,pointerup:up,pointercancel:up,lostpointercapture:up,input:edit,keydown:key,
+        copy:clipboardEvent,cut:clipboardEvent,paste:clipboardEvent};
     return {draw,clear,selection,attach(input) {
         for(const [name,fn] of Object.entries(listeners)) input.addEventListener(name,fn);
     },detach(input) {
@@ -558,15 +606,15 @@ function createRectangle() {
 const columnEditLimit = 4 * 1024 * 1024;
 const columnSizeError = "Текст после вставки слишком большой для редактора столбца.";
 
-function rectangleEdit(original,ranges,values) {
+function rectangleEdit(original,ranges,values,allowEmpty=false) {
     let budget=columnEditLimit-original.length;
     ranges.forEach(({remove,padding},i)=>{
         const value=values[i];
-        if(!value || /[\0\r\n\v\f\u0085\u2028\u2029]/.test(value)) throw Error("Введите непустую строку без переносов.");
-        budget+=remove-padding-value.length;
+        if (typeof value!=="string" || (!value && !allowEmpty) || /[\0\r\n\v\f\u0085\u2028\u2029]/.test(value)) throw Error("Введите текст без переносов и управляющих символов.");
+        budget+=remove-(value ? padding+value.length : 0);
     });
     if(budget<0) throw Error(columnSizeError);
-    return spliceColumnEdits(original,ranges.map(({at,remove,padding},i)=>({at,remove,text:" ".repeat(padding)+values[i]})));
+    return spliceColumnEdits(original,ranges.map(({at,remove,padding},i)=>({at,remove,text:values[i] ? " ".repeat(padding)+values[i] : ""})));
 }
 
 function lineStart(text,at) { return at===0 ? 0 : text.lastIndexOf("\n",at-1)+1; }

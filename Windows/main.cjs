@@ -301,7 +301,7 @@ async function jumpSearch(generation, index) {
 
 function installIPC() {
     handle("initial", state);
-    handle("bookmark-clipboard", text => {
+    handle("text-clipboard", text => {
         if (text === undefined) {
             const value=clipboard.readText();
             if (value.length>textLimit || value.includes("\0")) throw new Error("Буфер обмена не содержит подходящий текст до 4 МБ.");
