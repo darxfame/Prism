@@ -358,6 +358,18 @@ function createEditorTools(scope,revealSource) {
         refresh();
     }
     function beforeEdit(event) {
+        const block=rectangle.selection(editor);
+        if (block && event.inputType==="insertText" && event.cancelable && !event.isComposing && event.data) {
+            event.preventDefault();
+            try {
+                const {original,ranges}=block;
+                const change=rectangleEdit(original,ranges,Array(ranges.length).fill(event.data));
+                const expected=original.slice(0,change.from)+change.text+original.slice(change.to);
+                replacePreservingLines(change.from,change.to,change.text);
+                if (editor.value===expected) rectangle.resume(editor,block,event.data.length);
+            } catch (error) { notice(error.message); }
+            return;
+        }
         const state=lineBookmarks.get(editor);
         if (state && !state.edit) state.hint={start:editor.selectionStart,end:editor.selectionEnd,inputType:event.inputType};
     }
@@ -531,6 +543,22 @@ function createRectangle(onClipboard) {
         draw(input);
     }
 
+    function resume(input,block,length) {
+        const data=rectangleDocument(input), g=geometry(input);
+        let delta=0;
+        const ranges=block.ranges.map(range=>{
+            const at=range.at+delta+range.padding+length;
+            delta+=range.padding+length-range.remove;
+            const col=rectangleColumnAt(data.rows[range.row],at-data.starts[range.row],g.tabWidth);
+            return {row:range.row,at,remove:0,left:col,right:col,padding:0};
+        });
+        const base=ranges.find(range=>range.row===block.anchor.row) ?? ranges[0];
+        const tip=ranges.find(range=>range.row===block.end.row) ?? ranges.at(-1);
+        rectangleStates.set(input,{...data,ranges,anchor:{row:base.row,column:base.left},end:{row:tip.row,column:tip.left}});
+        input.setSelectionRange(tip.at,tip.at);
+        draw(input);
+    }
+
     function stop(input) {
         if(drag?.input!==input) return;
         const id=drag.id;
@@ -587,13 +615,15 @@ function createRectangle(onClipboard) {
             extend(input,event.key);
             return;
         }
-        if(!selection(input) || ["Alt","Control","Shift","Meta"].includes(event.key) || (event.altKey && event.key.toLowerCase()==="c")) return;
+        if (!selection(input) || ["Alt","Control","Shift","Meta"].includes(event.key) ||
+            (event.altKey && event.key.toLowerCase()==="c") ||
+            (!event.altKey && !event.ctrlKey && !event.metaKey && [...event.key].length===1)) return;
         if(event.key==="Escape") event.preventDefault();
         edit(event);
     }
     const listeners={pointerdown:down,pointermove:move,pointerup:up,pointercancel:up,lostpointercapture:up,input:edit,keydown:key,
         copy:clipboardEvent,cut:clipboardEvent,paste:clipboardEvent};
-    return {draw,clear,selection,attach(input) {
+    return {draw,clear,selection,resume,attach(input) {
         for(const [name,fn] of Object.entries(listeners)) input.addEventListener(name,fn);
     },detach(input) {
         if(!input) return;
