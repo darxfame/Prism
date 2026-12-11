@@ -226,9 +226,9 @@ async function openPaths(paths, group, requested) {
     return errors.join("; ");
 }
 
-async function searchableTab(tab) {
+async function searchableTab(tab, requireLive = false) {
     const live = await liveTab(tab.id);
-    if (!live) throw new Error("Вкладка недоступна.");
+    if (!live || (requireLive && !live.initialized)) throw new Error("Вкладка недоступна.");
     const text = live.initialized ? live.text : tab.text;
     if (typeof text !== "string" || text.length > textLimit) throw new Error("Текст превышает лимит поиска.");
     return text;
@@ -321,16 +321,30 @@ async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, fi
     for (const item of items.slice(0,fileLimit)) {
         if (remaining<=0 || output.length>=resultLimit) { limited=true; break; }
         try {
-            const file = typeof item==="string" ? await fs.realpath(item) : item.file;
+            let file, missingTab;
+            if (typeof item==="string") {
+                try { file = await fs.realpath(item); }
+                catch (error) {
+                    if (scope!=="project" || diskOnly || error.code!=="ENOENT") throw error;
+                    missingTab = openedFile(item);
+                    if (!missingTab) throw error;
+                    // A dangling link is not a missing file. Never follow it via the open buffer fallback.
+                    const entry = await fs.lstat(item).catch(failure=>{
+                        if (failure.code!=="ENOENT") throw failure;
+                    });
+                    if (entry) throw error;
+                    file = item;
+                }
+            } else file = item.file;
             if (scope==="project" && !samePath(item,file)) { skipped++; continue; }
             if (file && seen.has(pathKey(file))) continue;
             if (file) seen.add(pathKey(file));
-            const opened = typeof item==="string" ? openedFile(file) : item;
+            const opened = missingTab || (typeof item==="string" ? openedFile(file) : item);
             const tab = diskOnly ? null : opened;
             const encoding = !tab && opened?.encoding==="windows1251" ? "windows1251" : undefined;
             const onDisk = tab ? null : await fromDisk(file,encoding);
             if (scope==="project" && onDisk && !samePath(file,onDisk.file)) { skipped++; continue; }
-            const text = tab ? await searchableTab(tab) : onDisk.text;
+            const text = tab ? await searchableTab(tab,!!missingTab) : onDisk.text;
             remaining -= onDisk ? onDisk.original.length : text.length*2;
             if (remaining<0) { limited=true; break; }
             const found = matches(text,pattern,resultLimit-output.length+1);
