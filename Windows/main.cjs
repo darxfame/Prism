@@ -5,7 +5,8 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
 const { createHash, randomUUID } = require("node:crypto");
-const { literalPattern, literalReplacement, applyLiteral, replacementLimit, matches, folderEntries, fileLimit, resultLimit, byteBudget } = require("./workspace-search.cjs");
+const { workspacePattern, replacementText, applyPatches, replacementLimit, replacementBudget, matches, folderEntries, fileLimit, resultLimit, byteBudget } = require("./workspace-search.cjs");
+const {regexMatcher,WorkspaceMatchError} = require("./workspace-regex.cjs");
 const { readFile, resolveLocal, decode, encode, formats, replaceFile, diagram, textLimit } = require("./files.cjs");
 
 const {HexDocument,HexComparison,hexLimit} = require("./hex-document.cjs");
@@ -298,14 +299,24 @@ async function editProjects(action,id,value) {
     return {projects,selected:project?.id};
 }
 
-async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter, savedOnly, projectID, replacement) {
+function replacementBytes(before,edit,format,writeToDisk) {
+    if (writeToDisk && format.eol===null) throw new Error("Смешанные окончания строк: откройте файл во вкладке и сохраните копию.");
+    const updated=before.slice(0,edit.from)+edit.text+before.slice(edit.to);
+    if (updated===before) throw new Error("Результат не меняет текст.");
+    const bytes=encode(updated,format.encoding,format.eol ?? "\n");
+    if (bytes.length>textLimit) throw new Error("После замены файл превысит 4 МБ в исходной кодировке.");
+    return bytes;
+}
+
+async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter, savedOnly, projectID, replacement, options) {
+    const regex=options?.regex===true;
     const preview=replacement!==undefined;
     if (preview) {
         replacementPlan=undefined;
-        replacement=literalReplacement(replacement);
+        replacement=replacementText(replacement,regex);
         if (savedOnly===true) throw new Error("Снимите отметку «Только версия на диске» для замены.");
     }
-    const pattern = literalPattern(query,matchCase===true,wholeWord===true);
+    const pattern=workspacePattern(query,matchCase===true,wholeWord===true,regex,options?.multiline===true,options?.dotAll===true);
     if (!["tabs","files","folder","project"].includes(scope)) throw new Error("Неизвестная область поиска.");
     if (typeof filter!=="string" || filter.length>256) throw new Error("Некорректный фильтр расширений.");
     const diskOnly = scope!=="tabs" && savedOnly===true;
@@ -328,59 +339,73 @@ async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, fi
         } else items = filePaths;
     }
     const seen = new Set(), output = [], targets = [];
-    let total=0;
-    for (const item of items.slice(0,fileLimit)) {
-        if (remaining<=0 || (!preview && output.length>=resultLimit)) { limited=true; break; }
-        try {
-            let file, missingTab;
-            if (typeof item==="string") {
-                try { file = await fs.realpath(item); }
-                catch (error) {
-                    if (scope!=="project" || diskOnly || error.code!=="ENOENT") throw error;
-                    missingTab = openedFile(item);
-                    if (!missingTab) throw error;
-                    // A dangling link is not a missing file. Never follow it via the open buffer fallback.
-                    const entry = await fs.lstat(item).catch(failure=>{
-                        if (failure.code!=="ENOENT") throw failure;
-                    });
-                    if (entry) throw error;
-                    file = item;
+    let total=0, eligible=0, planBytes=replacementBudget;
+    const worker=regex ? regexMatcher(pattern,replacement) : null;
+    try {
+        for (const item of items.slice(0,fileLimit)) {
+            if (remaining<=0 || (!preview && output.length>=resultLimit)) { limited=true; break; }
+            try {
+                let file, missingTab;
+                if (typeof item==="string") {
+                    try { file = await fs.realpath(item); }
+                    catch (error) {
+                        if (scope!=="project" || diskOnly || error.code!=="ENOENT") throw error;
+                        missingTab = openedFile(item);
+                        if (!missingTab) throw error;
+                        // A dangling link is not a missing file. Never follow it via the open buffer fallback.
+                        const entry = await fs.lstat(item).catch(failure=>{
+                            if (failure.code!=="ENOENT") throw failure;
+                        });
+                        if (entry) throw error;
+                        file = item;
+                    }
+                } else file = item.file;
+                if (scope==="project" && !samePath(item,file)) { skipped++; continue; }
+                if (file && seen.has(pathKey(file))) continue;
+                if (file) seen.add(pathKey(file));
+                const opened = missingTab || (typeof item==="string" ? openedFile(file) : item);
+                const tab = diskOnly ? null : opened;
+                const encoding = !tab && opened?.encoding==="windows1251" ? "windows1251" : undefined;
+                const onDisk = tab ? null : await fromDisk(file,encoding);
+                if (scope==="project" && onDisk && !samePath(file,onDisk.file)) { skipped++; continue; }
+                const text = tab ? await searchableTab(tab,!!missingTab) : onDisk.text;
+                remaining -= onDisk ? onDisk.original.length : text.length*2;
+                if (remaining<0) { limited=true; break; }
+                const cap=preview ? replacementLimit-total+1 : resultLimit-output.length+1;
+                let found, size;
+                try {
+                    ({hits:found,payload:size}=worker ? await worker.scan(text,cap) : matches(text,pattern,cap,replacement));
+                } catch (error) { throw new WorkspaceMatchError(error.message); }
+                if (!found.length) continue;
+                const token = {id:tab?.id,file,encoding,hash:digest(onDisk ? onDisk.original : text)};
+                const name=tab ? title(tab) : path.basename(file);
+                if (preview) {
+                    if (total+found.length>replacementLimit || (planBytes-=size)<0) { limited=true; break; }
+                    total+=found.length;
+                    const format=tab ?? onDisk;
+                    let blocked;
+                    try {
+                        if (!tab && samePath(hex?.file,file)) throw new Error("Файл открыт в Hex-редакторе.");
+                        const edit=applyPatches(text,found,textLimit);
+                        replacementBytes(text,edit,format,!tab);
+                    } catch (error) { blocked=error.message; }
+                    if (!blocked) eligible+=found.length;
+                    targets.push({...token,name,hits:found,encoding:format.encoding,blocked,saveAs:!!tab && format.eol===null});
+                    continue;
                 }
-            } else file = item.file;
-            if (scope==="project" && !samePath(item,file)) { skipped++; continue; }
-            if (file && seen.has(pathKey(file))) continue;
-            if (file) seen.add(pathKey(file));
-            const opened = missingTab || (typeof item==="string" ? openedFile(file) : item);
-            const tab = diskOnly ? null : opened;
-            const encoding = !tab && opened?.encoding==="windows1251" ? "windows1251" : undefined;
-            const onDisk = tab ? null : await fromDisk(file,encoding);
-            if (scope==="project" && onDisk && !samePath(file,onDisk.file)) { skipped++; continue; }
-            const text = tab ? await searchableTab(tab,!!missingTab) : onDisk.text;
-            remaining -= onDisk ? onDisk.original.length : text.length*2;
-            if (remaining<0) { limited=true; break; }
-            const found = matches(text,pattern,preview ? replacementLimit-total+1 : resultLimit-output.length+1,
-                preview ? replacement : undefined);
-            if (!found.length) continue;
-            const token = {id:tab?.id,file,encoding,hash:digest(onDisk ? onDisk.original : text)};
-            const name=tab ? title(tab) : path.basename(file);
-            if (preview) {
-                if (total+found.length>replacementLimit) { limited=true; break; }
-                total+=found.length;
-                targets.push({...token,name,hits:found,encoding:tab?.encoding ?? onDisk.encoding});
-                continue;
-            }
-            for (const hit of found) {
-                if (output.length>=resultLimit) { limited=true; break; }
-                output.push({...hit,name,file});
-                targets.push({...token,start:hit.start,value:hit.value});
-            }
-        } catch { skipped++; }
-    }
+                for (const hit of found) {
+                    if (output.length>=resultLimit) { limited=true; break; }
+                    output.push({...hit,name,file});
+                    targets.push({...token,start:hit.start,value:hit.value});
+                }
+            } catch (error) { if (error instanceof WorkspaceMatchError) throw error; skipped++; }
+        }
+    } finally { await worker?.close(); }
     if (preview) {
         if (limited || items.length>fileLimit) throw new Error("Предпросмотр неполный: превышен лимит файлов, текста или 20 000 замен. Сузьте область.");
         const id=randomUUID();
-        replacementPlan={id,files:targets,value:replacement};
-        return {id,total,skipped,files:targets.map(({name,file,id,hits})=>({name,file,open:!!id,count:hits.length}))};
+        replacementPlan={id,files:targets};
+        return {id,total,eligible,skipped,files:targets.map(({name,file,id,hits,blocked,saveAs})=>({name,file,open:!!id,count:hits.length,blocked,saveAs}))};
     }
     searchHits = targets;
     return {generation:++searchGeneration, hits:output, skipped, limited:limited || items.length>fileLimit};
@@ -391,13 +416,13 @@ function replacementDetails(id,index,page) {
     if (!file || !Number.isSafeInteger(page) || page<0 || page>=Math.ceil(file.hits.length/20)) {
         throw new Error("Постройте предпросмотр заново.");
     }
-    return {hits:file.hits.slice(page*20,page*20+20),value:replacementPlan.value};
+    return {hits:file.hits.slice(page*20,page*20+20)};
 }
 
 async function replaceWorkspace(id,indices) {
     const plan=replacementPlan;
     if (typeof id!=="string" || plan?.id!==id || !Array.isArray(indices) || !indices.length || indices.length>plan.files.length ||
-        new Set(indices).size!==indices.length || indices.some(i=>!Number.isSafeInteger(i) || i<0 || i>=plan.files.length)) {
+        new Set(indices).size!==indices.length || indices.some(i=>!Number.isSafeInteger(i) || i<0 || i>=plan.files.length || plan.files[i].blocked)) {
         throw new Error("Создайте предпросмотр и отметьте файлы для замены.");
     }
     const files=indices.map(index=>plan.files[index]);
@@ -421,12 +446,8 @@ async function replaceWorkspace(id,indices) {
             if (decoded && (!samePath(decoded.file,item.file) || decoded.encoding!==item.encoding)) throw changed();
             const before=tab ? await searchableTab(tab) : decoded.text;
             if (digest(decoded ? decoded.original : before)!==item.hash) throw changed();
-            const edit=applyLiteral(before,item.hits,plan.value,textLimit);
-            const updated=before.slice(0,edit.from)+edit.text+before.slice(edit.to);
-            const format=tab ?? decoded;
-            if (!tab && format.eol===null) throw new Error("Смешанные окончания строк: откройте файл для правки во вкладке.");
-            const bytes=encode(updated,format.encoding,format.eol ?? "\n");
-            if (bytes.length>textLimit) throw new Error("После замены файл превысит 4 МБ в исходной кодировке.");
+            const edit=applyPatches(before,item.hits,textLimit);
+            const bytes=replacementBytes(before,edit,tab ?? decoded,!tab);
             if (tab) {
                 const args=[tab.id,before,edit,tab.text,tab.revision,!tab.file || markdownExtensions.includes(path.extname(tab.file).slice(1).toLowerCase())];
                 if (!await readWorkspace("workspaceReplaceTab("+args.map(value=>JSON.stringify(value)).join(",")+")")) throw changed();

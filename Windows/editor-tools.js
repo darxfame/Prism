@@ -425,8 +425,25 @@ function createEditorTools(scope,revealSource) {
     function replaceWorkspaceRange(input,edit) {
         const syncMarks=event=>updateBookmarks(input,event.inputType);
         if (input!==editor) input.addEventListener("input",syncMarks);
-        try { replacePreservingLines(edit.from,edit.to,edit.text,input); }
-        finally { input.removeEventListener("input",syncMarks); }
+        try {
+            const saved=lineBookmarks.get(input)?.marks;
+            let marks;
+            if (saved?.size) {
+                const before=input.value, after=before.slice(0,edit.from)+edit.text+before.slice(edit.to);
+                marks=new Set();
+                let i=0, delta=0;
+                for (const at of [...saved].sort((a,b)=>a-b)) {
+                    while (i<edit.changes.length && edit.changes[i].start<at && edit.changes[i].end<=at) {
+                        const {start,end,length}=edit.changes[i++];
+                        delta+=length-(end-start);
+                    }
+                    const range=edit.changes[i];
+                    const position=range && range.start<at ? range.start : at;
+                    marks.add(lineStart(after,position+delta));
+                }
+            }
+            replace(edit.from,edit.to,edit.text,false,marks,input);
+        } finally { input.removeEventListener("input",syncMarks); }
     }
     return {refresh,setEditor,replaceWorkspaceRange,setNumbers(value) { showNumbers = value; refresh(); },command(name) {
         if (!Object.hasOwn(actions,name)) return false;

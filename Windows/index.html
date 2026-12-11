@@ -164,7 +164,12 @@
       <div class="workspace-search-options">
         <label><input name="matchCase" type="checkbox"> Регистр</label>
         <label><input name="wholeWord" type="checkbox"> Целые слова</label>
+        <label><input name="regex" type="checkbox"> Регулярное выражение</label>
         <label id="workspace-disk-option" hidden><input name="diskOnly" type="checkbox"> Только версия на диске</label>
+      </div>
+      <div id="workspace-regex-options" class="workspace-search-options" hidden>
+        <label><input name="multiline" type="checkbox"> ^ и $ по строкам</label>
+        <label><input name="dotAll" type="checkbox"> Точка включает перенос строки</label>
       </div>
       <div class="column-actions">
         <button type="submit">Найти все</button>

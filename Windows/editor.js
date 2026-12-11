@@ -209,7 +209,9 @@ function workspaceDirty() {
     return [...docs.values()].filter(doc=>doc.savedText!==undefined && doc.input.value!==doc.savedText).map(doc=>doc.id);
 }
 for (const name of ["keydown","pointerdown","click","paste","drop"]) {
-    document.addEventListener(name,event=>{if (workspaceReplacing) event.preventDefault();},true);
+    document.addEventListener(name,event=>{
+        if (workspaceReplacing) { event.preventDefault(); event.stopImmediatePropagation(); }
+    },true);
 }
 function workspaceBeginReplacement() {
     if (!searchDialog.open || !operation || searchDialog.getAttribute("aria-busy")!=="true") {
@@ -376,6 +378,13 @@ function clearReplacement() {
     searchResults.hidden=false;
     replaceButtons();
 }
+function regexOptions() {
+    return {regex:searchFields.regex.checked,multiline:searchFields.multiline.checked,dotAll:searchFields.dotAll.checked};
+}
+function showRegexOptions() {
+    $("workspace-regex-options").hidden=!searchFields.regex.checked;
+    searchFields.replacement.placeholder=searchFields.regex.checked ? "$0 — совпадение, $1 — группа" : "Пустое поле удаляет совпадения";
+}
 function searchArgs() {
     const {scope,query,matchCase,wholeWord,recursive,filter,project}=searchFields;
     return [scope.value,query.value,matchCase.checked,wholeWord.checked,recursive.checked,filter.value,searchOnDisk(),project.value];
@@ -440,6 +449,7 @@ function openWorkspaceSearch(doc,manageProjects=false) {
         $("workspace-project-manager").open=true;
     }
     updateSearchScope();
+    showRegexOptions();
     searchFields.query.select();
 }
 function updateSearchScope() {
@@ -473,7 +483,7 @@ searchForm.addEventListener("submit",async event=>{
     searchStatus.textContent = "Поиск…";
     searchBusy(true);
     try {
-        const response = await window.prism.search(...args);
+        const response = await window.prism.search(...args,undefined,regexOptions());
         if (!response) { searchStatus.textContent="Поиск отменён." + previous; return; }
         if (response.error) throw new Error(response.error);
         const {generation,hits,limited,skipped} = response;
@@ -491,18 +501,19 @@ searchForm.addEventListener("submit",async event=>{
     } catch (error) { searchStatus.textContent=error.message + previous; }
     finally { searchBusy(false); }
 });
-const replacementInputs=new Set(["scope","query","matchCase","wholeWord","recursive","filter","diskOnly","project","replacement"]);
+const replacementInputs=new Set(["scope","query","matchCase","wholeWord","recursive","filter","diskOnly","project","replacement","regex","multiline","dotAll"]);
 for (const event of ["input","change"]) searchForm.addEventListener(event,({target})=>{
     if (replacementInputs.has(target.name)) clearReplacement();
+    if (target.name==="regex") showRegexOptions();
 });
-function renderReplacementDetails({hits,value}) {
+function renderReplacementDetails({hits}) {
     replacementRows.replaceChildren(...hits.map(hit=>{
         const item=document.createElement("li"), heading=document.createElement("strong");
         heading.textContent="Строка "+hit.line+", столбец "+hit.column;
         item.append(heading);
-        for (const [label,text] of [["До: ",hit.value],["После: ",value]]) {
+        for (const [label,text,empty] of [["До: ",hit.value," (пустое совпадение) "],["После: ",hit.after," (удалено) "]]) {
             const row=document.createElement("div"), context=document.createElement("code"), change=document.createElement("mark");
-            change.textContent=text || " (удалено) ";
+            change.textContent=text || empty;
             context.append(hit.beforeContext,change,hit.afterContext);
             row.append(label,context);
             item.append(row);
@@ -532,11 +543,12 @@ async function previewReplacement() {
     searchBusy(true);
     searchStatus.textContent="Построение предпросмотра…";
     try {
-        const result=await window.prism.search(...searchArgs(),searchFields.replacement.value);
+        const result=await window.prism.search(...searchArgs(),searchFields.replacement.value,regexOptions());
         if (!result) { searchStatus.textContent="Предпросмотр отменён."; return; }
         if (result.error) throw new Error(result.error);
-        searchStatus.textContent="Замен: "+result.total+" · файлов: "+result.files.length+
-            (result.skipped ? " · не прочитано: "+result.skipped : "");
+        const blocked=result.files.filter(file=>file.blocked).length;
+        searchStatus.textContent="Замен доступно: "+result.eligible+" · файлов: "+(result.files.length-blocked)+
+            (blocked ? " · недоступно: "+blocked : "")+(result.skipped ? " · не прочитано: "+result.skipped : "");
         if (!result.files.length) return;
         replacementPreview={...result,selected:new Set(),index:0,page:0};
         searchResults.hidden=true;
@@ -552,10 +564,12 @@ async function previewReplacement() {
             });
             show.type="button";
             show.value=index;
-            show.textContent=file.name+" · "+file.count+(file.open ? " · вкладка" : " · запись на диск");
+            show.textContent=file.name+" · "+file.count+" · "+(file.blocked || (file.saveAs ? "вкладка, только «Сохранить как…»" :
+                file.open ? "вкладка" : "запись на диск"));
             show.title=file.file || file.name;
             show.addEventListener("click",()=>showReplacementDetails(index,0));
-            row.append(check,show);
+            if (!file.blocked) row.append(check);
+            row.append(show);
             replacementFiles.append(row);
         }
         await showReplacementDetails(0,0);
