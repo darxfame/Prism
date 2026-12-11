@@ -135,3 +135,13 @@ footer { display:flex; gap:12px; padding:5px 12px; border-top: 1px solid var(--l
 
 .rectangle-selection { position:fixed; overflow:hidden; pointer-events:none; z-index:1; }
 .rectangle-selection span { position:absolute; background:light-dark(#4a83ce55,#83b8ff55); }
+
+
+#workspace-search { width:min(600px,calc(100vw - 48px)); max-height:80vh; }
+#workspace-search input[type="checkbox"] { width:auto; }
+.workspace-search-options { display:flex; flex-wrap:wrap; gap:12px; }
+#workspace-search-results { margin:0; padding:0; list-style:none; max-height:34vh; overflow:auto; }
+#workspace-search-results button {
+    display:block; width:100%; min-width:0; text-align:left; overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap; margin:0 0 3px; padding:5px 8px;
+}

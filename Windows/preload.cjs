@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld("prism", {
     initial: () => ipcRenderer.invoke("prism:initial"),
     open: (group,format) => ipcRenderer.invoke("prism:open", group, format),
     save: (id, text, as, format) => ipcRenderer.invoke("prism:save", id, text, as, format),
+    search: (...args) => ipcRenderer.invoke("prism:workspace-search", ...args),
+    jump: (generation,index) => ipcRenderer.invoke("prism:workspace-jump", generation,index),
     saveAll: () => ipcRenderer.invoke("prism:saveAll"),
     reopen: () => ipcRenderer.invoke("prism:reopen"),
     create: group => ipcRenderer.invoke("prism:new", group),

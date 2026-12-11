@@ -4,6 +4,8 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, session } = require
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
+const { createHash } = require("node:crypto");
+const { literalPattern, matches, folderEntries, fileLimit, resultLimit, byteBudget } = require("./workspace-search.cjs");
 const { readFile, resolveLocal, decode, encode, formats, replaceFile, diagram, textLimit } = require("./files.cjs");
 
 const editorURL = "prism://editor/index.html";
@@ -25,9 +27,10 @@ const types = {".html":"text/html; charset=utf-8", ".js":"text/javascript; chars
     ".woff2":"font/woff2", ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".gif":"image/gif",
     ".webp":"image/webp", ".svg":"image/svg+xml", ".bmp":"image/bmp"};
 const imageExtensions = new Set([".png",".jpg",".jpeg",".gif",".webp",".svg",".bmp"]);
-const filters = [{name:"Markdown и текст", extensions:["md","markdown","txt","mdown"]}, {name:"Все файлы", extensions:["*"]}];
+const markdownExtensions = ["md","markdown","mdown","mkd","mkdn"];
+const filters = [{name:"Markdown и текст", extensions:[...markdownExtensions,"txt"]}, {name:"Все файлы", extensions:["*"]}];
 let win, current, revision = 0, busy = false, quitConfirmed = false, startupError;
-let nextDocument = 0, focus = 0;
+let nextDocument = 0, focus = 0, searchGeneration = 0, searchHits = [];
 const documents = new Map(), selected = [null,null], closed = [], tabLimit = 32;
 let diagramWork = Promise.resolve();
 let pendingDiagrams = 0;
@@ -100,7 +103,7 @@ function state() {
         const tab = documents.get(id);
         if (!tab) return null;
         return {id:tab.id, text:tab.text, revision:tab.revision, restore:tab.restore,
-            markdown:!tab.file || /\.(md|markdown|mdown|mkd|mkdn)$/i.test(tab.file)};
+            markdown:!tab.file || markdownExtensions.includes(path.extname(tab.file).slice(1).toLowerCase())};
     }), tabs:[...documents.values()].map(tab => ({id:tab.id,group:tab.group,name:title(tab),dirty:tab.dirty})),error:startupError};
 }
 
@@ -161,7 +164,10 @@ async function fileAction(action) {
 
 async function saveDocument(current, text, as = false, selectedEncoding) {
     if (selectedEncoding !== undefined && (as !== true || !formats.has(selectedEncoding))) throw new Error("Неизвестная кодировка.");
-    if (typeof text !== "string" || Buffer.byteLength(text) > textLimit || /\0|\r/.test(text)) throw new Error("Недопустимый текст.");
+    if (typeof text !== "string") throw new Error("Недопустимый текст.");
+    // All supported encodings need at least one byte per normalized UTF-16 code unit.
+    if (text.length > textLimit) throw new Error("Размер файла превышает 4 МБ.");
+    if (/\0|\r/.test(text)) throw new Error("Недопустимый текст.");
     let file = current.file;
     if (!file || as === true) {
         const result = await dialog.showSaveDialog(win, {filters,defaultPath:file || "Без названия.md"});
@@ -192,6 +198,105 @@ async function saveDocument(current, text, as = false, selectedEncoding) {
         root:path.dirname(target),original:bytes,dirty:false,revision:++revision});
     win.webContents.send("prism:saved",current.id,text);
     return true;
+}
+
+const digest = value => createHash("sha256").update(value,typeof value==="string"?"utf16le":undefined).digest("hex");
+const openedFile = file => [...documents.values()].find(tab=>samePath(tab.file,file));
+
+async function openPaths(paths, group, requested) {
+    const errors = [];
+    let omitted = Math.max(0,paths.length-fileLimit);
+    for (const file of paths.slice(0,fileLimit)) {
+        try {
+            const real = await fs.realpath(file);
+            const existing = openedFile(real);
+            if (existing) { activate(existing); continue; }
+            if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
+            const opened = await fromDisk(real,requested);
+            const initial = documents.get(selected[group]);
+            if (win && members(group).length === 1 && initial && !initial.file &&
+                (await liveTab(initial.id))?.text === initial.text) documents.delete(initial.id);
+            add(opened,group);
+        } catch (error) {
+            if (errors.length<10) errors.push(path.basename(file)+": "+error.message);
+            else omitted++;
+        }
+    }
+    if (omitted) errors.push("Пропущено путей: "+omitted);
+    return errors.join("; ");
+}
+
+async function searchableTab(tab) {
+    const live = await liveTab(tab.id);
+    if (!live) throw new Error("Вкладка недоступна.");
+    const text = live.initialized ? live.text : tab.text;
+    if (typeof text !== "string" || text.length > textLimit) throw new Error("Текст превышает лимит поиска.");
+    return text;
+}
+
+async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter) {
+    const pattern = literalPattern(query,matchCase===true,wholeWord===true);
+    if (!["tabs","files","folder"].includes(scope)) throw new Error("Неизвестная область поиска.");
+    if (typeof filter!=="string" || filter.length>256) throw new Error("Некорректный фильтр расширений.");
+    const generation = ++searchGeneration;
+    searchHits = [];
+    let items = [...documents.values()], skipped = 0, limited = false, remaining = byteBudget;
+    if (scope!=="tabs") {
+        const {canceled,filePaths} = await dialog.showOpenDialog(win,scope==="folder"
+            ? {properties:["openDirectory"]} : {filters,properties:["openFile","multiSelections"]});
+        if (canceled) return null;
+        if (scope==="folder") {
+            const extensions = new Set(filter.toLowerCase().split(/[ ,;]+/).filter(Boolean).map(ext=>ext.replace(/^(?:\*\.)?\.?/,"")));
+            if ([...extensions].some(ext=>!ext || !/^[\p{L}\p{N}_+-]+$/u.test(ext))) throw new Error("Укажите расширения через пробел: md txt json.");
+            const listing = await folderEntries(await fs.realpath(filePaths[0]),recursive===true,extensions);
+            ({paths:items,skipped,limited} = listing);
+        } else items = filePaths;
+    }
+    const seen = new Set(), output = [];
+    for (const item of items.slice(0,fileLimit)) {
+        if (remaining<=0 || output.length>=resultLimit) { limited=true; break; }
+        try {
+            const file = typeof item==="string" ? await fs.realpath(item) : item.file;
+            if (file && seen.has(process.platform==="win32"?file.toLowerCase():file)) continue;
+            if (file) seen.add(process.platform==="win32"?file.toLowerCase():file);
+            const tab = typeof item==="string" ? openedFile(file) : item;
+            const onDisk = tab ? null : await fromDisk(file);
+            const text = tab ? await searchableTab(tab) : onDisk.text;
+            remaining -= onDisk ? onDisk.original.length : text.length*2;
+            if (remaining<0) { limited=true; break; }
+            const found = matches(text,pattern,resultLimit-output.length+1);
+            if (!found.length) continue;
+            const token = {id:tab?.id,file,hash:digest(onDisk ? onDisk.original : text)};
+            for (const hit of found) {
+                if (output.length>=resultLimit) { limited=true; break; }
+                output.push({...hit,name:tab ? title(tab) : path.basename(file),file});
+                searchHits.push({...token,start:hit.start,value:hit.value});
+            }
+        } catch { skipped++; }
+    }
+    return {generation, hits:output, skipped, limited:limited || items.length>fileLimit};
+}
+
+async function jumpSearch(generation, index) {
+    const hit = generation===searchGeneration && Number.isSafeInteger(index) && searchHits[index];
+    if (!hit) throw new Error("Запустите поиск заново.");
+    const changed = () => new Error("Файл или вкладка изменились. Запустите поиск заново.");
+    let tab = documents.get(hit.id);
+    if (hit.id) {
+        if (!tab || (hit.file && !samePath(tab.file,hit.file)) || digest(await searchableTab(tab))!==hit.hash) throw changed();
+    } else {
+        const opened = await fromDisk(hit.file);
+        if (!samePath(opened.file,hit.file) || digest(opened.original)!==hit.hash) throw changed();
+        tab = openedFile(opened.file);
+        if (tab && await searchableTab(tab)!==opened.text) throw changed();
+        if (!tab) {
+            if (documents.size>=tabLimit) throw new Error("Слишком много открытых вкладок.");
+            tab = add(opened,focus);
+        }
+    }
+    activate(tab);
+    startupError = undefined;
+    return {...state(),target:{id:tab.id, start:hit.start, value:hit.value}};
 }
 
 function installIPC() {
@@ -301,22 +406,12 @@ function installIPC() {
         if (requested !== undefined && requested !== "windows1251") throw new Error("Неизвестная кодировка.");
         const {canceled,filePaths} = await dialog.showOpenDialog(win, {filters,properties:["openFile","multiSelections"]});
         if (canceled) return null;
-        const errors = [];
-        for (const file of filePaths) {
-            try {
-                const real = await fs.realpath(file);
-                const existing = [...documents.values()].find(tab => samePath(tab.file,real));
-                if (existing) { activate(existing); continue; }
-                if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
-                const opened = await fromDisk(real,requested);
-                const initial = documents.get(selected[group]);
-                if (members(group).length === 1 && initial && !initial.file && !initial.dirty) documents.delete(initial.id);
-                add(opened,group);
-            } catch (error) { errors.push(path.basename(file)+": "+error.message); }
-        }
+        const warning = await openPaths(filePaths,group,requested);
         startupError = undefined;
-        return {...state(),warning:errors.join("; ")};
+        return {...state(),warning};
     }));
+    handle("workspace-search", (...args) => fileAction(()=>searchWorkspace(...args)));
+    handle("workspace-jump", (generation,index) => fileAction(()=>jumpSearch(generation,index)));
     handle("save", (id, text, as, selectedEncoding) => fileAction(async () => {
         const tab = documents.get(id);
         if (!tab || selected[tab.group] !== id) throw new Error("Активная вкладка изменилась.");
@@ -364,6 +459,7 @@ function installMenu() {
             {type:"separator"},{role:"cut",label:"Вырезать"},{role:"copy",label:"Копировать"},
             {role:"paste",label:"Вставить"},{role:"selectAll",label:"Выделить всё"},
             {type:"separator"},{label:"Найти и заменить…",accelerator:"CmdOrCtrl+F",click:command("find")},
+            {label:"Поиск по вкладкам и файлам…",accelerator:"CmdOrCtrl+Shift+F",click:command("workspaceSearch")},
             {label:"Следующее совпадение",accelerator:"F3",click:command("findNext")},
             {label:"Предыдущее совпадение",accelerator:"Shift+F3",click:command("findPrev")},
             {label:"Строки",submenu:[
@@ -681,11 +777,9 @@ app.whenReady().then(async () => {
             ].join("\n"),"utf16be","\r\n"));
             add(await fromDisk(name));
         } else {
-            const arg = process.argv.slice(app.isPackaged ? 1 : 2).find(item => !item.startsWith("-") && /\.(?:md|markdown|mdown|txt)$/i.test(item));
-            if (arg) {
-                try { add(await fromDisk(path.resolve(arg))); }
-                catch (error) { startupError = error.message; }
-            }
+            const paths = process.argv.slice(app.isPackaged ? 1 : 2).filter(item=>!item.startsWith("-") &&
+                [...markdownExtensions,"txt"].includes(path.extname(item).slice(1).toLowerCase()));
+            startupError = await openPaths(paths,0) || undefined;
         }
         if (!current) blank();
         win = new BrowserWindow({width:1160,height:755,minWidth:690,minHeight:430,show:false,title:"Prism",

@@ -315,10 +315,79 @@ async function fileAction(action,takeFocus = false,done = "") {
     finally {operation=false; openButton.disabled=saveButton.disabled=saveAllButton.disabled=false;}
 }
 const open = format=>fileAction(()=>window.prism.open(focused,format),true);
+const searchDialog = $("workspace-search"), searchForm = searchDialog.querySelector("form");
+const searchFields = searchForm.elements, searchStatus = $("workspace-search-status"), searchResults = $("workspace-search-results");
+function searchBusy(value) {
+    for (const control of searchFields) control.disabled = value;
+    searchDialog.setAttribute("aria-busy", String(value));
+}
+function openWorkspaceSearch(doc) {
+    if (operation) return;
+    const value = doc?.input.value.slice(doc.input.selectionStart,doc.input.selectionEnd);
+    if (value && value.length<=256 && !value.includes("\n")) searchFields.query.value = value;
+    searchDialog.showModal();
+    searchFields.query.select();
+}
+searchFields.scope.addEventListener("change",()=>{
+    $("workspace-folder-options").hidden = searchFields.scope.value!=="folder";
+});
+$("workspace-search-close").addEventListener("click",()=>searchDialog.close());
+searchDialog.addEventListener("cancel",event=>{
+    if (searchDialog.getAttribute("aria-busy")==="true") event.preventDefault();
+});
+searchForm.addEventListener("submit",async event=>{
+    event.preventDefault();
+    if (operation || searchDialog.getAttribute("aria-busy")==="true") return;
+    const {scope,query,matchCase,wholeWord,recursive,filter} = searchFields;
+    const args = [scope.value,query.value,matchCase.checked,wholeWord.checked,recursive.checked,filter.value];
+    searchResults.replaceChildren();
+    searchStatus.textContent = "Поиск…";
+    searchBusy(true);
+    try {
+        const response = await window.prism.search(...args);
+        if (!response) { searchStatus.textContent="Поиск отменён."; return; }
+        if (response.error) throw new Error(response.error);
+        const {generation,hits,limited,skipped} = response;
+        searchStatus.textContent = "Совпадений: "+hits.length+
+            (skipped ? ". Пропущено: "+skipped : "")+(limited ? ". Достигнут предел поиска; сузьте область." : "");
+        hits.forEach((hit,index)=>{
+            const item = document.createElement("li"), button = document.createElement("button");
+            button.type = "button";
+            button.textContent = hit.name+":"+hit.line+":"+hit.column+"  "+hit.snippet;
+            if (hit.file) button.title = hit.file;
+            button.addEventListener("click",()=>goToSearchHit(generation,index));
+            item.append(button); searchResults.append(item);
+        });
+    } catch (error) { searchStatus.textContent=error.message; }
+    finally { searchBusy(false); }
+});
+async function goToSearchHit(generation,index) {
+    if (operation || searchDialog.getAttribute("aria-busy")==="true") return;
+    searchBusy(true);
+    try {
+        const response = await window.prism.jump(generation,index);
+        if (!response || response.error) throw new Error(response?.error || "Редактор занят.");
+        accept(response,true);
+        const {id,start,value} = response.target, doc = docs.get(id);
+        if (!doc || doc.input.value.slice(start,start+value.length)!==value) throw new Error("Текст изменился. Запустите поиск заново.");
+        searchDialog.close();
+        const group = groups[doc.group];
+        if (doc.markdown && doc.view==="reading") {
+            doc.view = "split"; group.setDocument(doc); updateHeader();
+        }
+        doc.input.focus();
+        doc.input.setSelectionRange(start,start+value.length);
+        const line = doc.input.value.slice(0,start).split("\n").length-1;
+        doc.input.scrollTop = Math.max(0,line*parseFloat(getComputedStyle(doc.input).lineHeight)-doc.input.clientHeight/3);
+        group.sync();
+    } catch (error) { searchStatus.textContent=error.message; }
+    finally { searchBusy(false); }
+}
 function command(name) {
     if (document.querySelector("dialog[open]")) return;
     const group=groups[focused], doc=group.active;
-    if (name==="open") open();
+    if (name==="workspaceSearch") openWorkspaceSearch(doc);
+    else if (name==="open") open();
     else if (name==="open1251") open("windows1251");
     else if (name==="new") fileAction(()=>window.prism.create(focused),true);
     else if (name==="split") fileAction(window.prism.split,true);

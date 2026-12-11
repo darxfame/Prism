@@ -83,6 +83,33 @@
       tabindex="0" hidden></div>
     <section class="group" id="right-group" aria-label="Правая группа" hidden></section>
   </main>
+  <dialog id="workspace-search" class="column-dialog" aria-labelledby="workspace-search-title">
+    <form>
+      <h2 id="workspace-search-title">Поиск по вкладкам и файлам</h2>
+      <input name="query" type="search" required maxlength="256" placeholder="Найти" aria-label="Найти">
+      <label>Область
+        <select name="scope">
+          <option value="tabs">Открытые вкладки</option>
+          <option value="files">Выбранные файлы</option>
+          <option value="folder">Папка</option>
+        </select>
+      </label>
+      <div id="workspace-folder-options" hidden>
+        <label>Расширения <input name="filter" maxlength="256" placeholder="Например, md txt json"></label>
+        <label><input name="recursive" type="checkbox"> Включить подпапки</label>
+      </div>
+      <div class="workspace-search-options">
+        <label><input name="matchCase" type="checkbox"> Регистр</label>
+        <label><input name="wholeWord" type="checkbox"> Целые слова</label>
+      </div>
+      <div class="column-actions">
+        <button type="submit">Найти все</button>
+        <button type="button" id="workspace-search-close">Закрыть</button>
+      </div>
+      <output id="workspace-search-status" aria-live="polite"></output>
+      <ol id="workspace-search-results" aria-label="Совпадения"></ol>
+    </form>
+  </dialog>
   <div id="buffers"></div>
   <template id="group-template">
   <nav data-ui="tabs" aria-label="Открытые файлы"></nav>
