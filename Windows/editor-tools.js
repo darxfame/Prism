@@ -66,6 +66,27 @@ function createEditorTools(scope,revealSource) {
         if (bookmarks) bookmarks.edit=null;
     }
 
+    // Literal replacements and column fills don't add or remove any line breaks.
+    function replacePreservingLines(start, end, text) {
+        const saved=lineBookmarks.get(editor)?.marks;
+        let marks;
+        if (saved?.size) {
+            const before=editor.value, after=before.slice(0,start)+text+before.slice(end);
+            marks=new Set();
+            let from=0, to=0;
+            for (const at of [...saved].sort((a,b)=>a-b)) {
+                while (from<at) {
+                    const oldBreak=before.indexOf("\n",from), newBreak=after.indexOf("\n",to);
+                    if (oldBreak<0 || newBreak<0 || oldBreak>=at) throw Error("Не удалось сохранить позиции закладок.");
+                    from=oldBreak+1;
+                    to=newBreak+1;
+                }
+                marks.add(to);
+            }
+        }
+        replace(start,end,text,false,marks);
+    }
+
     function editLines(command) {
         revealSource();
         const value = editor.value, a = editor.selectionStart, b = editor.selectionEnd;
@@ -115,7 +136,7 @@ function createEditorTools(scope,revealSource) {
                 const change = block ? rectangleEdit(original,rows,values) : columnEdit(original,from,start,rows,values);
                 dialog.close();
                 revealSource();
-                replace(change.from,change.to,change.text);
+                replacePreservingLines(change.from,change.to,change.text);
                 editor.setSelectionRange(change.start,change.start);
             } catch (reason) { error.textContent = reason.message; }
         });
@@ -171,15 +192,20 @@ function createEditorTools(scope,revealSource) {
         const regex = pattern();
         if (!regex) return;
         if (all) {
-            let count = 0;
-            const next = editor.value.replace(regex,() => { count++; return replacement.value; });
-            replace(0,editor.value.length,next);
+            const before=editor.value;
+            let count=0, start=0, end=0;
+            const next=before.replace(regex,(match,at)=>{
+                if (count++===0) start=at;
+                end=at+match.length;
+                return replacement.value;
+            });
+            if (count) replacePreservingLines(start,end,next.slice(start,next.length-(before.length-end)));
             result.textContent = "Замен: "+count;
         } else {
             const a = editor.selectionStart, b = editor.selectionEnd;
             regex.lastIndex = a;
             const match = regex.exec(editor.value);
-            if (match?.index === a && a+match[0].length === b) replace(a,b,replacement.value);
+            if (match?.index === a && a+match[0].length === b) replacePreservingLines(a,b,replacement.value);
             find();
         }
     }
