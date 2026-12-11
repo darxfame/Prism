@@ -92,12 +92,30 @@
           <option value="tabs">Открытые вкладки</option>
           <option value="files">Выбранные файлы</option>
           <option value="folder">Папка</option>
+          <option value="project">Проект</option>
         </select>
       </label>
-      <div id="workspace-folder-options" hidden>
-        <label>Расширения <input name="filter" maxlength="256" placeholder="Например, md txt json"></label>
-        <label><input name="recursive" type="checkbox"> Включить подпапки</label>
+      <div id="workspace-project-options" class="workspace-project-options" hidden>
+        <label>Проект <select name="project"></select></label>
+        <details id="workspace-project-manager">
+          <summary>Управление списками</summary>
+          <div class="workspace-project-options">
+            <label>Название <input name="projectName" maxlength="80" placeholder="Новый проект"></label>
+            <div class="column-actions">
+              <button type="button" data-project-action="create">Создать</button>
+              <button type="button" data-project-action="delete">Удалить список</button>
+            </div>
+            <label>Файлы проекта <select name="projectFile" size="4"></select></label>
+            <div class="column-actions">
+              <button type="button" data-project-action="add">Добавить файлы…</button>
+              <button type="button" data-project-action="remove">Убрать из списка</button>
+            </div>
+            <output id="workspace-project-status" aria-live="polite"></output>
+          </div>
+        </details>
       </div>
+      <label id="workspace-filter-option" hidden>Расширения <input name="filter" maxlength="256" placeholder="Например, md txt json"></label>
+      <label id="workspace-recursive-option" hidden><input name="recursive" type="checkbox"> Включить подпапки</label>
       <div class="workspace-search-options">
         <label><input name="matchCase" type="checkbox"> Регистр</label>
         <label><input name="wholeWord" type="checkbox"> Целые слова</label>

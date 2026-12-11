@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld("prism", {
     open: (group,format) => ipcRenderer.invoke("prism:open", group, format),
     save: (id, text, as, format) => ipcRenderer.invoke("prism:save", id, text, as, format),
     search: (...args) => ipcRenderer.invoke("prism:workspace-search", ...args),
+    projects: () => ipcRenderer.invoke("prism:projects"),
+    editProject: (action,id,value) => ipcRenderer.invoke("prism:edit-project",action,id,value),
     jump: (generation,index) => ipcRenderer.invoke("prism:workspace-jump", generation,index),
     textClipboard: text => ipcRenderer.invoke("prism:text-clipboard", text),
     saveAll: () => ipcRenderer.invoke("prism:saveAll"),

@@ -4,7 +4,7 @@ const { app, BrowserWindow, Menu, dialog, clipboard, ipcMain, protocol, session 
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
-const { createHash } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { literalPattern, matches, folderEntries, fileLimit, resultLimit, byteBudget } = require("./workspace-search.cjs");
 const { readFile, resolveLocal, decode, encode, formats, replaceFile, diagram, textLimit } = require("./files.cjs");
 
@@ -234,19 +234,85 @@ async function searchableTab(tab) {
     return text;
 }
 
-async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter, savedOnly) {
+const projectLimit = 32;
+const projectPath = () => path.join(app.getPath("userData"), "workspace-projects.json");
+const pathKey = file => process.platform==="win32" ? file.toLowerCase() : file;
+
+async function readProjects() {
+    let bytes;
+    try { bytes = await readFile(projectPath(),textLimit); }
+    catch (error) { if (error.code==="ENOENT") return {projects:[]}; throw error; }
+    const projects = JSON.parse(bytes.toString("utf8"));
+    if (!Array.isArray(projects) || projects.length>projectLimit || projects.some(project =>
+        !project || typeof project.id!=="string" || typeof project.name!=="string" ||
+        !Array.isArray(project.files) || project.files.length>fileLimit ||
+        project.files.some(file=>typeof file!=="string" || !path.isAbsolute(file) || file.includes("\0")))) {
+        throw new Error("Не удалось прочитать список проектов.");
+    }
+    return {projects,bytes};
+}
+
+async function editProjects(action,id,value) {
+    const {projects,bytes} = await readProjects();
+    let project = projects.find(item=>item.id===id);
+    if (action==="create") {
+        const name = typeof value==="string" ? value.trim() : "";
+        if (!name || name.length>80 || /[\u0000-\u001f]/.test(name)) throw new Error("Введите название проекта (до 80 символов).");
+        if (projects.some(item=>item.name.toLowerCase()===name.toLowerCase())) throw new Error("Это название уже используется.");
+        if (projects.length>=projectLimit) throw new Error("Достигнут предел проектов: "+projectLimit+".");
+        project = {id:randomUUID(),name,files:[]};
+        projects.push(project);
+    } else {
+        if (!project) throw new Error("Выберите проект.");
+        if (action==="add") {
+            const {canceled,filePaths} = await dialog.showOpenDialog(win,{filters,properties:["openFile","multiSelections"]});
+            if (canceled) return null;
+            if (filePaths.length>fileLimit) throw new Error("Выберите не более "+fileLimit+" файлов.");
+            const files = new Map(project.files.map(file=>[pathKey(file),file]));
+            for (const candidate of filePaths) {
+                const file = await fs.realpath(candidate);
+                if ((await fs.stat(file)).isFile()) files.set(pathKey(file),file);
+            }
+            if (files.size>fileLimit) throw new Error("В проекте может быть не более "+fileLimit+" файлов.");
+            project.files = [...files.values()];
+        } else if (action==="remove") {
+            const index = project.files.indexOf(value);
+            if (index<0) throw new Error("Выберите файл проекта.");
+            project.files.splice(index,1);
+        } else if (action==="delete") {
+            const {response} = await dialog.showMessageBox(win,{type:"question",message:"Удалить список «"+project.name+"»?",
+                detail:"Файлы на диске останутся.",buttons:["Отмена","Удалить список"],defaultId:0,cancelId:0});
+            if (response!==1) return null;
+            projects.splice(projects.indexOf(project),1);
+            project = null;
+        } else throw new Error("Неизвестная команда проекта.");
+    }
+    const data = Buffer.from(JSON.stringify(projects),"utf8");
+    if (data.length>textLimit) throw new Error("Список проектов слишком большой.");
+    await fs.mkdir(app.getPath("userData"),{recursive:true});
+    await replaceFile(projectPath(),data,bytes);
+    return {projects,selected:project?.id};
+}
+
+async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter, savedOnly, projectID) {
     const pattern = literalPattern(query,matchCase===true,wholeWord===true);
-    if (!["tabs","files","folder"].includes(scope)) throw new Error("Неизвестная область поиска.");
+    if (!["tabs","files","folder","project"].includes(scope)) throw new Error("Неизвестная область поиска.");
     if (typeof filter!=="string" || filter.length>256) throw new Error("Некорректный фильтр расширений.");
     const diskOnly = scope!=="tabs" && savedOnly===true;
     let items = [...documents.values()], skipped = 0, limited = false, remaining = byteBudget;
-    if (scope!=="tabs") {
+    const extensions = new Set((scope==="folder" || scope==="project" ? filter : "").toLowerCase()
+        .split(/[ ,;]+/).filter(Boolean).map(ext=>ext.replace(/^(?:\*\.)?\.?/,"")));
+    if ([...extensions].some(ext=>!ext || !/^[\p{L}\p{N}_+-]+$/u.test(ext))) throw new Error("Укажите расширения через пробел: md txt json.");
+    if (scope==="project") {
+        const {projects} = await readProjects();
+        const project = projects.find(item=>item.id===projectID);
+        if (!project?.files.length) throw new Error("Добавьте файлы в проект.");
+        items = project.files.filter(file=>!extensions.size || extensions.has(path.extname(file).slice(1).toLowerCase()));
+    } else if (scope!=="tabs") {
         const {canceled,filePaths} = await dialog.showOpenDialog(win,scope==="folder"
             ? {properties:["openDirectory"]} : {filters,properties:["openFile","multiSelections"]});
         if (canceled) return null;
         if (scope==="folder") {
-            const extensions = new Set(filter.toLowerCase().split(/[ ,;]+/).filter(Boolean).map(ext=>ext.replace(/^(?:\*\.)?\.?/,"")));
-            if ([...extensions].some(ext=>!ext || !/^[\p{L}\p{N}_+-]+$/u.test(ext))) throw new Error("Укажите расширения через пробел: md txt json.");
             const listing = await folderEntries(await fs.realpath(filePaths[0]),recursive===true,extensions);
             ({paths:items,skipped,limited} = listing);
         } else items = filePaths;
@@ -256,12 +322,14 @@ async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, fi
         if (remaining<=0 || output.length>=resultLimit) { limited=true; break; }
         try {
             const file = typeof item==="string" ? await fs.realpath(item) : item.file;
-            if (file && seen.has(process.platform==="win32"?file.toLowerCase():file)) continue;
-            if (file) seen.add(process.platform==="win32"?file.toLowerCase():file);
+            if (scope==="project" && !samePath(item,file)) { skipped++; continue; }
+            if (file && seen.has(pathKey(file))) continue;
+            if (file) seen.add(pathKey(file));
             const opened = typeof item==="string" ? openedFile(file) : item;
             const tab = diskOnly ? null : opened;
             const encoding = !tab && opened?.encoding==="windows1251" ? "windows1251" : undefined;
             const onDisk = tab ? null : await fromDisk(file,encoding);
+            if (scope==="project" && onDisk && !samePath(file,onDisk.file)) { skipped++; continue; }
             const text = tab ? await searchableTab(tab) : onDisk.text;
             remaining -= onDisk ? onDisk.original.length : text.length*2;
             if (remaining<0) { limited=true; break; }
@@ -424,6 +492,8 @@ function installIPC() {
     }));
     handle("workspace-search", (...args) => fileAction(()=>searchWorkspace(...args)));
     handle("workspace-jump", (generation,index) => fileAction(()=>jumpSearch(generation,index)));
+    handle("projects", async () => ({projects:(await readProjects()).projects}));
+    handle("edit-project", (action,id,value) => fileAction(()=>editProjects(action,id,value)));
     handle("save", (id, text, as, selectedEncoding) => fileAction(async () => {
         const tab = documents.get(id);
         if (!tab || selected[tab.group] !== id) throw new Error("Активная вкладка изменилась.");
@@ -459,6 +529,7 @@ function installMenu() {
             {label:"Открыть последнюю закрытую вкладку",accelerator:"CmdOrCtrl+Shift+T",click:command("reopen")},
             {label:"Открыть…", accelerator:"CmdOrCtrl+O", click:command("open")},
             {label:"Открыть в Windows-1251…",click:command("open1251")},
+            {label:"Проекты…",click:command("projects")},
             {label:"Сохранить", accelerator:"CmdOrCtrl+S", click:command("save")},
             {label:"Сохранить всё", click:command("saveAll")},
             {label:"Сохранить как…", accelerator:"CmdOrCtrl+Shift+S", click:command("saveAs")},

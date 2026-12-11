@@ -322,17 +322,76 @@ function searchBusy(value) {
     for (const button of searchResults.querySelectorAll("button")) button.disabled = value;
     searchDialog.setAttribute("aria-busy", String(value));
 }
-function openWorkspaceSearch(doc) {
+const projectStatus = $("workspace-project-status");
+let projects = [];
+function projectOptions(preferred = searchFields.project.value) {
+    searchFields.project.replaceChildren(...projects.map(project=>new Option(project.name,project.id)));
+    if (!projects.length) searchFields.project.add(new Option("Нет проектов",""));
+    if (projects.some(project=>project.id===preferred)) searchFields.project.value=preferred;
+    showProjectFiles();
+}
+function showProjectFiles() {
+    const project = projects.find(item=>item.id===searchFields.project.value);
+    searchFields.projectFile.replaceChildren(...(project?.files || []).map(file=>{
+        const option = new Option(file.split(/[\\/]/).at(-1),file);
+        option.title = file;
+        return option;
+    }));
+    projectStatus.textContent = project ? "Файлов: "+project.files.length : "Создайте список и добавьте файлы.";
+}
+async function loadProjectOptions() {
+    searchBusy(true);
+    try {
+        const response = await window.prism.projects();
+        if (response?.error) throw new Error(response.error);
+        projects = response.projects;
+        projectOptions();
+        if (!projects.length) $("workspace-project-manager").open=true;
+    } catch (error) { searchStatus.textContent=error.message; }
+    finally { searchBusy(false); }
+}
+async function changeProject(action) {
+    if (operation || searchDialog.getAttribute("aria-busy")==="true") return;
+    const value = action==="create" ? searchFields.projectName.value : searchFields.projectFile.value;
+    searchBusy(true);
+    try {
+        const response = await window.prism.editProject(action,searchFields.project.value,value);
+        if (response?.error) throw new Error(response.error);
+        if (!response) return;
+        projects = response.projects;
+        projectOptions(response.selected);
+        if (action==="create") searchFields.projectName.value="";
+    } catch (error) { projectStatus.textContent=error.message; }
+    finally { searchBusy(false); }
+}
+function openWorkspaceSearch(doc,manageProjects=false) {
     if (operation) return;
     const value = doc?.input.value.slice(doc.input.selectionStart,doc.input.selectionEnd);
     if (value && value.length<=256 && !value.includes("\n")) searchFields.query.value = value;
     searchDialog.showModal();
+    if (manageProjects) {
+        searchFields.scope.value="project";
+        $("workspace-project-manager").open=true;
+    }
+    updateSearchScope();
     searchFields.query.select();
 }
-searchFields.scope.addEventListener("change",()=>{
-    $("workspace-folder-options").hidden = searchFields.scope.value!=="folder";
-    $("workspace-disk-option").hidden = searchFields.scope.value==="tabs";
+function updateSearchScope() {
+    const scope = searchFields.scope.value;
+    $("workspace-project-options").hidden = scope!=="project";
+    $("workspace-filter-option").hidden = scope!=="folder" && scope!=="project";
+    $("workspace-recursive-option").hidden = scope!=="folder";
+    $("workspace-disk-option").hidden = scope==="tabs";
+    if (scope==="project") loadProjectOptions();
+}
+searchFields.scope.addEventListener("change",updateSearchScope);
+searchFields.project.addEventListener("change",showProjectFiles);
+searchFields.projectName.addEventListener("keydown",event=>{
+    if (event.key==="Enter" && !event.isComposing) {event.preventDefault(); changeProject("create");}
 });
+for (const button of searchDialog.querySelectorAll("[data-project-action]")) {
+    button.addEventListener("click",()=>changeProject(button.dataset.projectAction));
+}
 $("workspace-search-close").addEventListener("click",()=>searchDialog.close());
 searchDialog.addEventListener("cancel",event=>{
     if (searchDialog.getAttribute("aria-busy")==="true") event.preventDefault();
@@ -340,9 +399,9 @@ searchDialog.addEventListener("cancel",event=>{
 searchForm.addEventListener("submit",async event=>{
     event.preventDefault();
     if (operation || searchDialog.getAttribute("aria-busy")==="true") return;
-    const {scope,query,matchCase,wholeWord,recursive,filter,diskOnly} = searchFields;
+    const {scope,query,matchCase,wholeWord,recursive,filter,diskOnly,project} = searchFields;
     const savedOnly = scope.value!=="tabs" && diskOnly.checked;
-    const args = [scope.value,query.value,matchCase.checked,wholeWord.checked,recursive.checked,filter.value,savedOnly];
+    const args = [scope.value,query.value,matchCase.checked,wholeWord.checked,recursive.checked,filter.value,savedOnly,project.value];
     const previous = searchResults.childElementCount ? " Предыдущие результаты сохранены." : "";
     searchStatus.textContent = "Поиск…";
     searchBusy(true);
@@ -390,7 +449,7 @@ async function goToSearchHit(generation,index) {
 function command(name) {
     if (document.querySelector("dialog[open]")) return;
     const group=groups[focused], doc=group.active;
-    if (name==="workspaceSearch") openWorkspaceSearch(doc);
+    if (name==="workspaceSearch" || name==="projects") openWorkspaceSearch(doc,name==="projects");
     else if (name==="open") open();
     else if (name==="open1251") open("windows1251");
     else if (name==="new") fileAction(()=>window.prism.create(focused),true);

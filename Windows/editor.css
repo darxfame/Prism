@@ -146,6 +146,9 @@ footer { display:flex; gap:12px; padding:5px 12px; border-top: 1px solid var(--l
 #workspace-search { width:min(600px,calc(100vw - 48px)); max-height:80vh; }
 #workspace-search input[type="checkbox"] { width:auto; }
 .workspace-search-options { display:flex; flex-wrap:wrap; gap:12px; }
+.workspace-project-options { display:grid; gap:6px; min-width:0; }
+.workspace-project-options details > div { margin-block-start:6px; }
+.workspace-project-options select { width:100%; min-width:0; }
 #workspace-search-results { margin:0; padding:0; list-style:none; max-height:34vh; overflow:auto; }
 #workspace-search-results button {
     display:block; width:100%; min-width:0; text-align:left; overflow:hidden; text-overflow:ellipsis;
