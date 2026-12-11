@@ -319,6 +319,7 @@ const searchDialog = $("workspace-search"), searchForm = searchDialog.querySelec
 const searchFields = searchForm.elements, searchStatus = $("workspace-search-status"), searchResults = $("workspace-search-results");
 function searchBusy(value) {
     for (const control of searchFields) control.disabled = value;
+    for (const button of searchResults.querySelectorAll("button")) button.disabled = value;
     searchDialog.setAttribute("aria-busy", String(value));
 }
 function openWorkspaceSearch(doc) {
@@ -330,6 +331,7 @@ function openWorkspaceSearch(doc) {
 }
 searchFields.scope.addEventListener("change",()=>{
     $("workspace-folder-options").hidden = searchFields.scope.value!=="folder";
+    $("workspace-disk-option").hidden = searchFields.scope.value==="tabs";
 });
 $("workspace-search-close").addEventListener("click",()=>searchDialog.close());
 searchDialog.addEventListener("cancel",event=>{
@@ -338,17 +340,19 @@ searchDialog.addEventListener("cancel",event=>{
 searchForm.addEventListener("submit",async event=>{
     event.preventDefault();
     if (operation || searchDialog.getAttribute("aria-busy")==="true") return;
-    const {scope,query,matchCase,wholeWord,recursive,filter} = searchFields;
-    const args = [scope.value,query.value,matchCase.checked,wholeWord.checked,recursive.checked,filter.value];
-    searchResults.replaceChildren();
+    const {scope,query,matchCase,wholeWord,recursive,filter,diskOnly} = searchFields;
+    const savedOnly = scope.value!=="tabs" && diskOnly.checked;
+    const args = [scope.value,query.value,matchCase.checked,wholeWord.checked,recursive.checked,filter.value,savedOnly];
+    const previous = searchResults.childElementCount ? " Предыдущие результаты сохранены." : "";
     searchStatus.textContent = "Поиск…";
     searchBusy(true);
     try {
         const response = await window.prism.search(...args);
-        if (!response) { searchStatus.textContent="Поиск отменён."; return; }
+        if (!response) { searchStatus.textContent="Поиск отменён." + previous; return; }
         if (response.error) throw new Error(response.error);
         const {generation,hits,limited,skipped} = response;
-        searchStatus.textContent = "Совпадений: "+hits.length+
+        searchResults.replaceChildren();
+        searchStatus.textContent = (savedOnly ? "На диске · " : "") + "Совпадений: "+hits.length+
             (skipped ? ". Пропущено: "+skipped : "")+(limited ? ". Достигнут предел поиска; сузьте область." : "");
         hits.forEach((hit,index)=>{
             const item = document.createElement("li"), button = document.createElement("button");
@@ -358,7 +362,7 @@ searchForm.addEventListener("submit",async event=>{
             button.addEventListener("click",()=>goToSearchHit(generation,index));
             item.append(button); searchResults.append(item);
         });
-    } catch (error) { searchStatus.textContent=error.message; }
+    } catch (error) { searchStatus.textContent=error.message + previous; }
     finally { searchBusy(false); }
 });
 async function goToSearchHit(generation,index) {

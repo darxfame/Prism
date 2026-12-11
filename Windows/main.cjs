@@ -234,12 +234,11 @@ async function searchableTab(tab) {
     return text;
 }
 
-async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter) {
+async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter, savedOnly) {
     const pattern = literalPattern(query,matchCase===true,wholeWord===true);
     if (!["tabs","files","folder"].includes(scope)) throw new Error("Неизвестная область поиска.");
     if (typeof filter!=="string" || filter.length>256) throw new Error("Некорректный фильтр расширений.");
-    const generation = ++searchGeneration;
-    searchHits = [];
+    const diskOnly = scope!=="tabs" && savedOnly===true;
     let items = [...documents.values()], skipped = 0, limited = false, remaining = byteBudget;
     if (scope!=="tabs") {
         const {canceled,filePaths} = await dialog.showOpenDialog(win,scope==="folder"
@@ -252,29 +251,32 @@ async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, fi
             ({paths:items,skipped,limited} = listing);
         } else items = filePaths;
     }
-    const seen = new Set(), output = [];
+    const seen = new Set(), output = [], targets = [];
     for (const item of items.slice(0,fileLimit)) {
         if (remaining<=0 || output.length>=resultLimit) { limited=true; break; }
         try {
             const file = typeof item==="string" ? await fs.realpath(item) : item.file;
             if (file && seen.has(process.platform==="win32"?file.toLowerCase():file)) continue;
             if (file) seen.add(process.platform==="win32"?file.toLowerCase():file);
-            const tab = typeof item==="string" ? openedFile(file) : item;
-            const onDisk = tab ? null : await fromDisk(file);
+            const opened = typeof item==="string" ? openedFile(file) : item;
+            const tab = diskOnly ? null : opened;
+            const encoding = !tab && opened?.encoding==="windows1251" ? "windows1251" : undefined;
+            const onDisk = tab ? null : await fromDisk(file,encoding);
             const text = tab ? await searchableTab(tab) : onDisk.text;
             remaining -= onDisk ? onDisk.original.length : text.length*2;
             if (remaining<0) { limited=true; break; }
             const found = matches(text,pattern,resultLimit-output.length+1);
             if (!found.length) continue;
-            const token = {id:tab?.id,file,hash:digest(onDisk ? onDisk.original : text)};
+            const token = {id:tab?.id,file,encoding,hash:digest(onDisk ? onDisk.original : text)};
             for (const hit of found) {
                 if (output.length>=resultLimit) { limited=true; break; }
                 output.push({...hit,name:tab ? title(tab) : path.basename(file),file});
-                searchHits.push({...token,start:hit.start,value:hit.value});
+                targets.push({...token,start:hit.start,value:hit.value});
             }
         } catch { skipped++; }
     }
-    return {generation, hits:output, skipped, limited:limited || items.length>fileLimit};
+    searchHits = targets;
+    return {generation:++searchGeneration, hits:output, skipped, limited:limited || items.length>fileLimit};
 }
 
 async function jumpSearch(generation, index) {
@@ -285,7 +287,7 @@ async function jumpSearch(generation, index) {
     if (hit.id) {
         if (!tab || (hit.file && !samePath(tab.file,hit.file)) || digest(await searchableTab(tab))!==hit.hash) throw changed();
     } else {
-        const opened = await fromDisk(hit.file);
+        const opened = await fromDisk(hit.file,hit.encoding);
         if (!samePath(opened.file,hit.file) || digest(opened.original)!==hit.hash) throw changed();
         tab = openedFile(opened.file);
         if (tab && await searchableTab(tab)!==opened.text) throw changed();
