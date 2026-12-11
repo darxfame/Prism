@@ -7,39 +7,63 @@ function createEditorTools(scope,revealSource) {
     const result = $("find-result");
     const rectangle = createRectangle();
     let showNumbers = false;
-    let lastText, lineCount = 1;
+    let lastText, starts = [];
+    function sourceStarts() {
+        const text = editor.value;
+        if (lastText!==text) {
+            lastText=text;
+            starts=[0];
+            for (let i=text.indexOf("\n"); i!==-1; i=text.indexOf("\n",i+1)) starts.push(i+1);
+        }
+        return starts;
+    }
+    function notice(message) { document.getElementById("status").textContent=message; }
+    function reveal(at) {
+        revealSource();
+        rectangle.clear(editor);
+        editor.focus();
+        editor.setSelectionRange(at,at);
+        const line = lineNumber(sourceStarts(),at);
+        editor.scrollTop=Math.max(0,line*parseFloat(getComputedStyle(editor).lineHeight)-editor.clientHeight/3);
+        editor.dispatchEvent(new Event("scroll"));
+    }
 
     function refresh() {
         rectangle.draw(editor);
-        gutter.hidden = !showNumbers;
-        if (!showNumbers || !editor?.clientHeight) return;
-        if (lastText !== editor.value) {
-            lastText = editor.value;
-            lineCount = lastText.split("\n").length;
-        }
+        const marked = lineBookmarks.get(editor)?.marks;
+        gutter.hidden = !showNumbers && !marked?.size;
+        gutter.classList.toggle("markers-only",!showNumbers);
+        if (gutter.hidden || !editor?.clientHeight) return;
+        const offsets=sourceStarts();
         const style = getComputedStyle(editor);
         const lineHeight = parseFloat(style.lineHeight), padding = parseFloat(style.paddingTop);
         const first = Math.max(0, Math.floor((editor.scrollTop-padding)/lineHeight));
         const count = Math.ceil(editor.clientHeight/lineHeight)+2;
         const rows = [];
-        for (let line=first; line<Math.min(lineCount, first+count); line++) {
+        for (let line=first; line<Math.min(offsets.length, first+count); line++) {
             const row = document.createElement("span");
-            row.textContent = line+1;
+            row.textContent = showNumbers ? line+1 : "";
+            row.dataset.offset=offsets[line];
+            row.dataset.marked=String(!!marked?.has(offsets[line]));
+            row.title=(marked?.has(offsets[line]) ? "Снять закладку" : "Поставить закладку")+" · строка "+(line+1);
             row.style.top = (padding + line*lineHeight - editor.scrollTop)+"px";
             rows.push(row);
         }
         gutter.replaceChildren(...rows);
     }
 
-    function replace(start, end, text, select = false) {
+    function replace(start, end, text, select = false, marks) {
         rectangle.clear(editor);
         if (editor.value.slice(start,end) === text) return;
+        const bookmarks = lineBookmarks.get(editor);
+        if (bookmarks) bookmarks.edit={start,end,marks};
         editor.focus();
         editor.setSelectionRange(start,end);
         // Chromium preserves the native Undo stack for insertText, unlike assigning value or setRangeText.
         if (document.execCommand(text ? "insertText" : "delete", false, text) && select) {
             editor.setSelectionRange(start,start+text.length);
         }
+        if (bookmarks) bookmarks.edit=null;
     }
 
     function editLines(command) {
@@ -47,7 +71,9 @@ function createEditorTools(scope,revealSource) {
         const value = editor.value, a = editor.selectionStart, b = editor.selectionEnd;
         const edit = lineEdit(value,a,b,command);
         if (!edit || value.slice(edit.from,edit.to) === edit.text) return;
-        replace(edit.from,edit.to,edit.text);
+        const marks=lineBookmarks.get(editor)?.marks;
+        const reordered=marks?.size ? reorderBookmarks(marks,value,edit,command) : undefined;
+        replace(edit.from,edit.to,edit.text,false,reordered);
         editor.setSelectionRange(edit.start,edit.end);
     }
 
@@ -158,9 +184,103 @@ function createEditorTools(scope,revealSource) {
         }
     }
 
+    function setMarks(marks) {
+        if (marks.size>bookmarkLimit) { notice("Лимит: 10 000 закладок в документе."); return; }
+        lineBookmarks.set(editor,{marks,text:editor.value,undo:[],redo:[]});
+        refresh();
+    }
+    function toggleBookmark(at = lineStart(editor.value,editor.selectionStart)) {
+        const marks=new Set(lineBookmarks.get(editor)?.marks);
+        if (!marks.delete(at)) marks.add(at);
+        setMarks(marks);
+    }
+    function jumpBookmark(backward = false) {
+        const marks=[...lineBookmarks.get(editor)?.marks ?? []].sort((a,b)=>a-b);
+        if (!marks.length) { notice("В этой вкладке нет закладок."); return; }
+        const at=lineStart(editor.value,editor.selectionStart);
+        reveal(backward ? marks.findLast(mark=>mark<at) ?? marks.at(-1) : marks.find(mark=>mark>at) ?? marks[0]);
+    }
+    function markMatches() {
+        const regex=pattern();
+        if (!regex) return;
+        const marks=new Set(lineBookmarks.get(editor)?.marks), offsets=sourceStarts();
+        for (const match of editor.value.matchAll(regex)) {
+            marks.add(offsets[lineNumber(offsets,match.index)]);
+            if (marks.size>bookmarkLimit) break;
+        }
+        setMarks(marks);
+        result.textContent=marks.size>bookmarkLimit ? "Лимит: 10 000 закладок." : "Закладок: "+marks.size;
+    }
+    async function bookmarkLines(command) {
+        const input=editor, before=input.value, state=lineBookmarks.get(input);
+        if (!state?.marks.size) { notice("В этой вкладке нет закладок."); return; }
+        const offsets=sourceStarts(), output=[], marks=new Set();
+        let size=0, clip;
+        try {
+            if (command==="copy" || command==="cut") {
+                const text=[...state.marks].sort((a,b)=>a-b).map(at=>before.slice(at,lineEnd(before,at,false))).join("\n");
+                const response=await window.prism.bookmarkClipboard(text);
+                if (response?.error) throw Error(response.error);
+            } else if (command==="paste") {
+                const response=await window.prism.bookmarkClipboard();
+                if (response?.error) throw Error(response.error);
+                clip=response?.text?.replace(/\r\n?|\r/g,"\n");
+                if (!clip) return;
+            }
+            if (command==="copy") return;
+            if (input!==editor || before!==input.value || state!==lineBookmarks.get(input)) {
+                throw Error("Текст или закладки изменились. Повторите команду.");
+            }
+            for (let i=0;i<offsets.length;i++) {
+                const at=offsets[i], end=offsets[i+1] ?? before.length, marked=state.marks.has(at);
+                if ((command==="removeUnmarked" && !marked) || ((command==="cut" || command==="remove") && marked)) continue;
+                if (marked) marks.add(size);
+                const row=marked && clip!==undefined ? clip+(end>at && before[end-1]==="\n"?"\n":"") : before.slice(at,end);
+                size+=row.length;
+                if (size>4*1024*1024) throw Error("После вставки документ превысит 4 МБ.");
+                output.push(row);
+            }
+            const caret=Math.min(size,input.selectionStart);
+            replace(0,before.length,output.join(""),false,marks);
+            input.setSelectionRange(caret,caret);
+        } catch (error) { notice(error.message); }
+    }
+
+    gutter.addEventListener("pointerdown",event=>{
+        const row=event.target.closest("[data-offset]");
+        if (!editor || !row || event.button!==0) return;
+        event.preventDefault();
+        editor.focus();
+        toggleBookmark(Number(row.dataset.offset));
+    });
+    function goToLine() {
+        const input=editor, offsets=sourceStarts();
+        const dialog=document.getElementById("go-to-line"), field=dialog.querySelector("input");
+        field.max=offsets.length;
+        field.value=lineNumber(offsets,input.selectionStart)+1;
+        dialog.querySelector("output").textContent="Всего строк: "+offsets.length;
+        dialog.querySelector("form").onsubmit=event=>{
+            event.preventDefault();
+            if (input!==editor) { dialog.close(); return; }
+            const at=sourceStarts()[field.valueAsNumber-1];
+            if (at===undefined) return;
+            dialog.close();
+            reveal(at);
+        };
+        dialog.showModal();
+        field.select();
+    }
+
     function closeFind() { form.hidden = true; editor.focus(); }
-    const actions = {find:openFind,findNext:() => find(),findPrev:() => find(true),columnEditor:showColumnEditor};
+    const actions = {find:openFind,findNext:() => find(),findPrev:() => find(true),columnEditor:showColumnEditor,
+        bookmarkToggle:()=>toggleBookmark(), bookmarkNext:()=>jumpBookmark(), bookmarkPrevious:()=>jumpBookmark(true),
+        bookmarkClear:()=>setMarks(new Set()), bookmarkInvert:()=>{
+            const marks=lineBookmarks.get(editor)?.marks;
+            setMarks(new Set(sourceStarts().filter(at=>!marks?.has(at)).slice(0,bookmarkLimit+1)));
+        }, goToLine};
     for (const name of ["moveUp","moveDown","duplicate","deleteLines","joinLines","sortLines","sortDown","sortInteger","reverseLines","deduplicateLines","trimLines"]) actions[name] = () => editLines(name);
+    for (const name of ["copy","cut","paste","remove","removeUnmarked"]) actions["bookmark:"+name]=()=>bookmarkLines(name);
+    $("find-bookmark").addEventListener("click",markMatches);
     $("find-close").addEventListener("click",closeFind);
     $("find-prev").addEventListener("click",() => find(true));
     $("replace-next").addEventListener("click",() => substitute(false));
@@ -173,6 +293,14 @@ function createEditorTools(scope,revealSource) {
     function escape(event) {
         if (event.key === "Escape" && !form.hidden) {event.preventDefault(); closeFind();}
     }
+    function onEdit(event) {
+        updateBookmarks(editor,event.inputType);
+        refresh();
+    }
+    function beforeEdit(event) {
+        const state=lineBookmarks.get(editor);
+        if (state && !state.edit) state.hint={start:editor.selectionStart,end:editor.selectionEnd,inputType:event.inputType};
+    }
     const observer = new ResizeObserver(refresh);
     function setEditor(input) {
         if (editor !== input) {
@@ -180,12 +308,14 @@ function createEditorTools(scope,revealSource) {
             rectangle.detach(editor);
             editor?.removeEventListener("keydown",escape);
             editor?.removeEventListener("scroll",refresh);
-            editor?.removeEventListener("input",refresh);
+            editor?.removeEventListener("beforeinput",beforeEdit);
+            editor?.removeEventListener("input",onEdit);
             editor = input;
             if (editor) {
                 editor.addEventListener("keydown",escape);
                 editor.addEventListener("scroll",refresh);
-                editor.addEventListener("input",refresh);
+                editor.addEventListener("beforeinput",beforeEdit);
+                editor.addEventListener("input",onEdit);
                 observer.observe(editor);
                 rectangle.attach(editor);
             }
@@ -474,4 +604,95 @@ function lineEdit(value,a,b,command) {
     else if (command==="trimLines") return edit(from,to,rows.map(row=>row.replace(/[ \t]+$/,"")).join("\n")+ending);
     else return null;
     return edit(from,to,rows.join("\n")+ending);
+}
+
+const lineBookmarks = new WeakMap(), bookmarkLimit = 10000;
+function lineNumber(offsets,at) {
+    let lo=0, hi=offsets.length;
+    while (lo+1<hi) {
+        const mid=(lo+hi)>>1;
+        if (offsets[mid]<=at) lo=mid; else hi=mid;
+    }
+    return lo;
+}
+
+function updateBookmarks(input,inputType) {
+    const state=lineBookmarks.get(input);
+    if (!state) return;
+    const before=state.text, text=input.value, edit=state.edit ?? state.hint, marks=state.edit?.marks;
+    state.hint=null;
+    if (before===text) return;
+    state.text=text;
+    const redo=inputType==="historyRedo", undo=inputType==="historyUndo";
+    if (redo || undo) {
+        const source=redo?state.redo:state.undo, target=redo?state.undo:state.redo;
+        const at=source.findLastIndex(entry=>(redo?entry.after:entry.before)===text);
+        if (at>=0) {
+            state.marks=redo ? source[at].newMarks : source[at].oldMarks;
+            target.push(...source.splice(at).reverse());
+            return;
+        }
+        state.undo=[]; state.redo=[];
+    }
+    let start=edit?.start ?? 0, end=edit?.end ?? 0, plus=text.length-before.length+end-start;
+    if (edit && start===end && plus<0) {
+        if (edit.inputType==="deleteContentBackward") start=Math.max(0,start+plus);
+        if (edit.inputType==="deleteContentForward") end=Math.min(before.length,end-plus);
+        plus=text.length-before.length+end-start;
+    }
+    if (!edit || plus<0 || before.slice(0,start)!==text.slice(0,start) || before.slice(end)!==text.slice(start+plus)) {
+        start=0;
+        const length=Math.min(before.length,text.length);
+        while (start<length && before.charCodeAt(start)===text.charCodeAt(start)) start++;
+        end=before.length;
+        let after=text.length;
+        while (end>start && after>start && before.charCodeAt(end-1)===text.charCodeAt(after-1)) {end--; after--;}
+        plus=after-start;
+    }
+    const next=marks ?? new Set();
+    if (!marks) for (const offset of state.marks) {
+        if (offset<start) next.add(offset);
+        else if (offset>=end) next.add(lineStart(text,offset+plus-(end-start)));
+        else if (end<lineEnd(before,offset)) next.add(lineStart(text,start+plus));
+        else if (offset===start && plus) next.add(lineStart(text,start));
+    }
+    if (!undo && !redo) {
+        state.redo=[];
+        // Cap bookmark snapshots; Chromium still owns the text Undo stack.
+        if (before.length+text.length<=512000 && state.marks.size+next.size<=2000 && (state.marks.size || next.size)) {
+            state.undo.push({before,after:text,oldMarks:state.marks,newMarks:next});
+            if (state.undo.length>8) state.undo.shift();
+        } else state.undo=[];
+    }
+    state.marks=next;
+}
+
+function reorderBookmarks(marks,text,edit,command) {
+    const moves=["moveUp","moveDown","reverseLines","sortLines","sortDown","sortInteger","deduplicateLines","trimLines"];
+    if (!moves.includes(command)) return undefined;
+    const old=text.slice(edit.from,edit.to).replace(/\n$/,"").split("\n");
+    const rows=edit.text.replace(/\n$/,"").split("\n");
+    const selected=new Set();
+    let at=edit.from;
+    old.forEach((value,i)=>{ if (marks.has(at)) selected.add(i); at+=value.length+1; });
+    const output=new Set([...marks].filter(at=>at<edit.from || at>=edit.to).map(at=>at>=edit.to
+        ? at+edit.text.length-(edit.to-edit.from) : at));
+    const occurrences=new Map();
+    if (command.startsWith("sort") || command==="deduplicateLines") {
+        old.forEach((value,i)=>{
+            if (!occurrences.has(value)) occurrences.set(value,[]);
+            occurrences.get(value).push(i);
+        });
+    }
+    const cursors=new Map();
+    at=edit.from;
+    rows.forEach((value,i)=>{
+        const ordinal=cursors.get(value) ?? 0;
+        const original=command==="moveUp" ? (i+1)%old.length : command==="moveDown" ? (i+old.length-1)%old.length
+            : command==="reverseLines" ? old.length-1-i : command==="trimLines" ? i : occurrences.get(value)?.[ordinal];
+        if (selected.has(original) || (command==="deduplicateLines" && occurrences.get(value)?.some(row=>selected.has(row)))) output.add(at);
+        cursors.set(value,ordinal+1);
+        at+=value.length+1;
+    });
+    return output;
 }

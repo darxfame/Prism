@@ -1,6 +1,6 @@
 "use strict";
 
-const { app, BrowserWindow, Menu, dialog, ipcMain, protocol, session } = require("electron");
+const { app, BrowserWindow, Menu, dialog, clipboard, ipcMain, protocol, session } = require("electron");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
@@ -301,6 +301,16 @@ async function jumpSearch(generation, index) {
 
 function installIPC() {
     handle("initial", state);
+    handle("bookmark-clipboard", text => {
+        if (text === undefined) {
+            const value=clipboard.readText();
+            if (value.length>textLimit || value.includes("\0")) throw new Error("Буфер обмена не содержит подходящий текст до 4 МБ.");
+            return {text:value};
+        }
+        if (typeof text!=="string" || text.length>textLimit || text.includes("\0")) throw new Error("Недопустимый текст для копирования.");
+        clipboard.writeText(text);
+        return true;
+    });
     handle("zoom", value => {
         if (typeof value !== "number" || !Number.isFinite(value) || value < 0.7 || value > 2.5) {
             throw new Error("Масштаб должен быть от 70 до 250 %.");
@@ -462,6 +472,20 @@ function installMenu() {
             {label:"Поиск по вкладкам и файлам…",accelerator:"CmdOrCtrl+Shift+F",click:command("workspaceSearch")},
             {label:"Следующее совпадение",accelerator:"F3",click:command("findNext")},
             {label:"Предыдущее совпадение",accelerator:"Shift+F3",click:command("findPrev")},
+            {label:"Перейти к строке…",accelerator:"CmdOrCtrl+G",click:command("goToLine")},
+            {label:"Закладки",submenu:[
+                {label:"Поставить или снять закладку",accelerator:"CmdOrCtrl+F2",click:command("bookmarkToggle")},
+                {label:"Следующая закладка",accelerator:"F2",click:command("bookmarkNext")},
+                {label:"Предыдущая закладка",accelerator:"Shift+F2",click:command("bookmarkPrevious")},
+                {label:"Снять все закладки",click:command("bookmarkClear")},
+                {label:"Инвертировать закладки",click:command("bookmarkInvert")},
+                {type:"separator"},
+                {label:"Копировать отмеченные строки",click:command("bookmark:copy")},
+                {label:"Вырезать отмеченные строки",click:command("bookmark:cut")},
+                {label:"Заменить отмеченные строки из буфера",click:command("bookmark:paste")},
+                {label:"Удалить отмеченные строки",click:command("bookmark:remove")},
+                {label:"Удалить неотмеченные строки",click:command("bookmark:removeUnmarked")}
+            ]},
             {label:"Строки",submenu:[
                 {label:"Переместить вверх",accelerator:"Alt+Up",click:command("moveUp")},
                 {label:"Переместить вниз",accelerator:"Alt+Down",click:command("moveDown")},

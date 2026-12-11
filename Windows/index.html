@@ -110,6 +110,17 @@
       <ol id="workspace-search-results" aria-label="Совпадения"></ol>
     </form>
   </dialog>
+  <dialog id="go-to-line" class="column-dialog" aria-labelledby="go-to-line-title">
+    <form>
+      <h2 id="go-to-line-title">Перейти к строке</h2>
+      <label>Номер строки <input type="number" min="1" step="1" required></label>
+      <output></output>
+      <div class="column-actions">
+        <button type="submit">Перейти</button>
+        <button type="button" id="go-to-line-close">Отмена</button>
+      </div>
+    </form>
+  </dialog>
   <div id="buffers"></div>
   <template id="group-template">
   <nav data-ui="tabs" aria-label="Открытые файлы"></nav>
@@ -125,6 +136,7 @@
         <input data-ui="replacement" type="text" aria-label="Заменить на" placeholder="Заменить на">
         <button type="button" data-ui="replace-next">Заменить</button>
         <button type="button" data-ui="replace-all">Заменить все</button>
+        <button type="button" data-ui="find-bookmark" title="Поставить закладки на найденные строки">Отметить строки</button>
         <output data-ui="find-result" aria-live="polite"></output>
       </form>
       <div data-ui="source-body">

@@ -56,7 +56,13 @@ textarea { resize:none; outline:none; padding:16px; background:var(--surface); c
 .document-panes[data-view=split] [data-ui="source-pane"] { border-right:1px solid var(--line); }
 [data-ui="gutter"] { position:relative; flex:none; width:6ch; overflow:hidden; background:var(--canvas);
     color:var(--muted); font:14px/1.6 Consolas, monospace; user-select:none; }
-[data-ui="gutter"] span { position:absolute; inset-inline:0 6px; text-align:right; }
+[data-ui="gutter"] span { position:absolute; inset-inline:0; height:1.6em; padding-inline-end:6px; text-align:right; cursor:pointer; }
+[data-ui="gutter"].markers-only { width:17px; }
+[data-ui="gutter"] span[data-marked="true"]::before {
+    content:""; position:absolute; inset-inline-start:5px; top:calc(50% - 5px);
+    width:7px; height:10px; background:var(--text); clip-path:polygon(0 0,100% 0,100% 100%,50% 70%,0 100%);
+}
+[data-ui="gutter"] span:hover { background:var(--line); }
 [data-ui="find-bar"] { display:flex; flex-wrap:wrap; align-items:center; gap:4px; padding:5px 8px; border-bottom:1px solid var(--line); }
 [data-ui="find-bar"] input:not([type=checkbox]) { min-height:26px; width:13ch; min-width:0; font:inherit; }
 [data-ui="find-result"] { color:var(--muted); }

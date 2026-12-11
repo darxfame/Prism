@@ -419,6 +419,7 @@ saveAllButton.addEventListener("mousedown",event=>{
 for (const button of modes) button.addEventListener("click",()=>{
     groups[focused].changeMode(button.dataset.view); updateHeader();
 });
+$("go-to-line-close").addEventListener("click",()=>$("go-to-line").close());
 window.prism.onCommand(command);
 outline.addEventListener("change",()=>{
     if (outline.value!=="") groups[focused].jump(Number(outline.value));
