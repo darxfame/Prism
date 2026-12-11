@@ -135,7 +135,7 @@ footer { display:flex; gap:12px; padding:5px 12px; border-top: 1px solid var(--l
     background:var(--canvas); color:inherit; font:inherit;
 }
 .column-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; }
-.column-dialog :is(input, select, button):focus-visible {
+.column-dialog :is(input, select, button, textarea):focus-visible {
     outline:2px solid var(--muted); outline-offset:-1px;
 }
 

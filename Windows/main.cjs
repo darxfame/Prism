@@ -674,7 +674,7 @@ async function checkReadingControls(frame) {
     const zoomLabel = () => win.webContents.executeJavaScript("document.querySelector('#zoom-level').textContent");
     const start = win.webContents.getZoomFactor();
     const before = await zoomLabel();
-    await win.webContents.executeJavaScript("document.querySelector('textarea').dispatchEvent(new WheelEvent('wheel',{deltaY:-120,ctrlKey:true,bubbles:true,cancelable:true}))");
+    await win.webContents.executeJavaScript("document.querySelector('#buffers textarea[data-active=true]').dispatchEvent(new WheelEvent('wheel',{deltaY:-120,ctrlKey:true,bubbles:true,cancelable:true}))");
     await sleep();
     if (await zoomLabel() === before || win.webContents.getZoomFactor() <= start) throw new Error("Ctrl+wheel failed over source");
     await frame.executeJavaScript("document.body.dispatchEvent(new WheelEvent('wheel',{deltaY:-120,ctrlKey:true,bubbles:true,cancelable:true}))");
@@ -743,7 +743,7 @@ async function checkReadingControls(frame) {
 
 async function checkTextEditor() {
     const run = script => win.webContents.executeJavaScript(script);
-    const select = "document.querySelector('textarea:not([hidden])')";
+    const select = "document.querySelector('#buffers textarea:not([hidden])')";
     const waitFor = async (script,message) => {
         for (let attempt=0;attempt<30;attempt++) {
             if (await run(script)) return;
@@ -808,7 +808,7 @@ async function checkTextEditor() {
         +"dialog.querySelector('[name=initial]').value="+JSON.stringify(number)+";"
         +"const form=dialog.querySelector('form'), button=dialog.querySelector('button[value=numbers]');"
         +"form.requestSubmit(button); return {message:dialog.querySelector('[role=alert]').textContent,"
-        +"text:document.querySelector('textarea:not([hidden])').value,open:dialog.open};})()");
+        +"text:document.querySelector('#buffers textarea:not([hidden])').value,open:dialog.open};})()");
     const overflow = await submitNumbers("9223372036854775807");
     if (!overflow?.open || overflow.text!=="a\nb\nc" || !overflow.message.includes("64-битных")) {
         throw new Error("Column overflow must leave the entire buffer unchanged: "+JSON.stringify(overflow));
@@ -914,7 +914,7 @@ async function runSmoke(report) {
                 await frame.executeJavaScript("document.querySelector('input[data-task-line]').click()");
                 let changed = false;
                 for (let attempt = 0; attempt < 20; attempt++) {
-                    const value = await win.webContents.executeJavaScript("document.querySelector('textarea').value");
+                    const value = await win.webContents.executeJavaScript("document.querySelector('#buffers textarea[data-active=true]').value");
                     if (value.includes("- [x]")) { changed = true; break; }
                     await new Promise(resolve => setTimeout(resolve, 50));
                 }
