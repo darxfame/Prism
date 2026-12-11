@@ -96,11 +96,11 @@ function encode(text, format, eol) {
     return Buffer.concat([bom,body]);
 }
 
-async function replaceFile(file, data, expected) {
+async function replaceFile(file, data, expected, limit = textLimit) {
     const tmp = path.join(path.dirname(file), ".prism-" + randomUUID());
     try {
         await fs.writeFile(tmp, data, {flag: "wx"});
-        if (expected && !(await readFile(file, textLimit)).equals(expected)) {
+        if (expected && !(await readFile(file, limit)).equals(expected)) {
             throw new Error("Файл изменился на диске. Сохраните правки в новый файл.");
         }
         if (expected) await fs.rename(tmp, file);

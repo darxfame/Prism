@@ -2,6 +2,8 @@
 const {contextBridge, ipcRenderer} = require("electron");
 contextBridge.exposeInMainWorld("prism", {
     initial: () => ipcRenderer.invoke("prism:initial"),
+    hex: (action,options) => ipcRenderer.invoke("prism:hex", action, options),
+    onHexError: handler => ipcRenderer.on("prism:hex-error", (_event,message) => handler(message)),
     open: (group,format) => ipcRenderer.invoke("prism:open", group, format),
     save: (id, text, as, format) => ipcRenderer.invoke("prism:save", id, text, as, format),
     search: (...args) => ipcRenderer.invoke("prism:workspace-search", ...args),

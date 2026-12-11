@@ -447,7 +447,15 @@ async function goToSearchHit(generation,index) {
     finally { searchBusy(false); }
 }
 function command(name) {
+    if (hexDialog.open) {
+        if (["save","saveAs","close"].includes(name)) runHex(name);
+        return;
+    }
     if (document.querySelector("dialog[open]")) return;
+    if (name==="openHex") {
+        if (!operation) runHex("open");
+        return;
+    }
     const group=groups[focused], doc=group.active;
     if (name==="workspaceSearch" || name==="projects") openWorkspaceSearch(doc,name==="projects");
     else if (name==="open") open();

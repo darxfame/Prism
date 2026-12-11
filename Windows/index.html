@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="editor.css">
   <script defer src="layout.js"></script>
   <script defer src="editor-tools.js"></script>
+  <script defer src="hex-editor.js"></script>
   <script defer src="editor.js"></script>
 </head>
 <body>
@@ -83,6 +84,41 @@
       tabindex="0" hidden></div>
     <section class="group" id="right-group" aria-label="Правая группа" hidden></section>
   </main>
+  <dialog id="hex-editor" class="column-dialog" aria-labelledby="hex-title">
+    <form>
+      <h2 id="hex-title">Hex-редактор · <span id="hex-file"></span></h2>
+      <div id="hex-summary"></div>
+      <div class="hex-controls">
+        <label>Смещение (HEX) <input name="offset" value="0" maxlength="10" spellcheck="false"></label>
+        <label>Длина (байт) <input name="count" type="number" min="0" max="67108864" value="1"></label>
+        <button type="button" data-hex="go">Перейти</button>
+        <label>Байт в строке <select name="width"><option>8</option><option selected>16</option><option>32</option></select></label>
+        <button type="button" data-hex="previous">Пред.</button>
+        <button type="button" data-hex="next">След.</button>
+      </div>
+      <div class="hex-table">
+        <table aria-label="Байты файла">
+          <thead><tr><th scope="col">Смещение</th><th scope="col">HEX</th><th scope="col">ASCII</th></tr></thead>
+          <tbody id="hex-rows"></tbody>
+        </table>
+      </div>
+      <div class="hex-controls">
+        <label class="hex-grow">Байты для поиска <input name="findBytes" maxlength="12288" spellcheck="false"></label>
+        <button type="button" data-hex="find">Найти от смещения</button>
+        <button type="button" data-hex="copy">Копировать HEX</button>
+      </div>
+      <label>Новые байты (HEX) <textarea name="patch" rows="2" maxlength="12288" spellcheck="false" placeholder="Например, 00 FF 0D 0A"></textarea></label>
+      <div class="hex-controls">
+        <button type="button" data-hex="edit">Заменить диапазон</button>
+        <button type="button" data-hex="undo">Отменить правку</button>
+        <button type="button" data-hex="redo">Повторить</button>
+        <button type="button" data-hex="save">Сохранить</button>
+        <button type="button" data-hex="saveAs">Сохранить как…</button>
+        <button type="button" data-hex="close">Закрыть</button>
+      </div>
+      <output aria-live="polite"></output>
+    </form>
+  </dialog>
   <dialog id="workspace-search" class="column-dialog" aria-labelledby="workspace-search-title">
     <form>
       <h2 id="workspace-search-title">Поиск по вкладкам и файлам</h2>

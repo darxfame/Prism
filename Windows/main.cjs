@@ -8,6 +8,8 @@ const { createHash, randomUUID } = require("node:crypto");
 const { literalPattern, matches, folderEntries, fileLimit, resultLimit, byteBudget } = require("./workspace-search.cjs");
 const { readFile, resolveLocal, decode, encode, formats, replaceFile, diagram, textLimit } = require("./files.cjs");
 
+const {HexDocument,hexLimit} = require("./hex-document.cjs");
+
 const editorURL = "prism://editor/index.html";
 const previewURL = "prism://preview/Preview.html";
 const resources = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, "..");
@@ -22,13 +24,14 @@ protocol.registerSchemesAsPrivileged([
     {scheme:"rw-image", privileges:{standard:true, secure:true}}
 ]);
 
-const editorAssets = new Set(["index.html","editor.js","editor.css","layout.js","editor-tools.js"]);
+const editorAssets = new Set(["index.html","editor.js","editor.css","layout.js","editor-tools.js","hex-editor.js"]);
 const types = {".html":"text/html; charset=utf-8", ".js":"text/javascript; charset=utf-8", ".css":"text/css; charset=utf-8",
     ".woff2":"font/woff2", ".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".gif":"image/gif",
     ".webp":"image/webp", ".svg":"image/svg+xml", ".bmp":"image/bmp"};
 const imageExtensions = new Set([".png",".jpg",".jpeg",".gif",".webp",".svg",".bmp"]);
 const markdownExtensions = ["md","markdown","mdown","mkd","mkdn"];
 const filters = [{name:"Markdown и текст", extensions:[...markdownExtensions,"txt"]}, {name:"Все файлы", extensions:["*"]}];
+let hex;
 let win, current, revision = 0, busy = false, quitConfirmed = false, startupError;
 let nextDocument = 0, focus = 0, searchGeneration = 0, searchHits = [];
 const documents = new Map(), selected = [null,null], closed = [], tabLimit = 32;
@@ -176,7 +179,7 @@ async function saveDocument(current, text, as = false, selectedEncoding) {
     }
     const target = path.join(await fs.realpath(path.dirname(file)), path.basename(file));
     const same = samePath(current.file,target);
-    if ([...documents.values()].some(tab => tab!==current && samePath(tab.file,target))) {
+    if (samePath(hex?.file,target) || [...documents.values()].some(tab => tab!==current && samePath(tab.file,target))) {
         throw new Error("Этот файл уже открыт в другой вкладке.");
     }
     const encoding = selectedEncoding ?? current.encoding;
@@ -209,6 +212,7 @@ async function openPaths(paths, group, requested) {
     for (const file of paths.slice(0,fileLimit)) {
         try {
             const real = await fs.realpath(file);
+            if (samePath(hex?.file,real)) throw new Error("Этот файл уже открыт в Hex-редакторе.");
             const existing = openedFile(real);
             if (existing) { activate(existing); continue; }
             if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
@@ -374,6 +378,7 @@ async function jumpSearch(generation, index) {
         tab = openedFile(opened.file);
         if (tab && await searchableTab(tab)!==opened.text) throw changed();
         if (!tab) {
+            if (samePath(hex?.file,opened.file)) throw new Error("Этот файл уже открыт в Hex-редакторе.");
             if (documents.size>=tabLimit) throw new Error("Слишком много открытых вкладок.");
             tab = add(opened,focus);
         }
@@ -383,7 +388,69 @@ async function jumpSearch(generation, index) {
     return {...state(),target:{id:tab.id, start:hit.start, value:hit.value}};
 }
 
+async function saveHex(saveAs) {
+    let target=hex.file;
+    if (saveAs) {
+        const result=await dialog.showSaveDialog(win,{defaultPath:target, title:"Сохранить Hex как новый файл"});
+        if (result.canceled) return false;
+        target=path.join(await fs.realpath(path.dirname(result.filePath)),path.basename(result.filePath));
+    } else {
+        const real=await fs.realpath(target).catch(error=>{
+            if (error.code!=="ENOENT") throw error;
+        });
+        if (!samePath(real,target)) throw new Error("Путь файла изменился. Сохраните правки в новый файл.");
+    }
+    if (openedFile(target)) throw new Error("Этот файл уже открыт в текстовой вкладке.");
+    const same=samePath(target,hex.file);
+    await replaceFile(target,hex.bytes,same ? hex.original : null,hexLimit);
+    hex.saved(target);
+    return true;
+}
+
+async function confirmHexClose() {
+    if (!hex?.dirty) return true;
+    const {response}=await dialog.showMessageBox(win,{type:"warning",message:"Есть несохранённые правки: "+path.basename(hex.file),
+        buttons:["Сохранить","Не сохранять","Отмена"],defaultId:0,cancelId:2,noLink:true});
+    return response===0 ? saveHex(false) : response===1;
+}
+
+async function hexAction(action,options={}) {
+    if (action==="open") {
+        if (hex) throw new Error("Сначала закройте текущий Hex-файл.");
+        const {canceled,filePaths}=await dialog.showOpenDialog(win,{title:"Открыть файл в Hex",properties:["openFile"]});
+        if (canceled) return null;
+        const file=await fs.realpath(filePaths[0]);
+        if (openedFile(file)) throw new Error("Файл уже открыт в текстовой вкладке. Закройте её перед открытием в Hex.");
+        const bytes=await readFile(file,hexLimit);
+        hex=new HexDocument(file,bytes);
+        return hex.page(0,16);
+    }
+    if (!hex) throw new Error("Нет открытого Hex-файла.");
+    if (action==="close") {
+        if (!await confirmHexClose()) return null;
+        hex=null;
+        return {closed:true};
+    }
+    const {width,start,count,text}=options;
+    const offset=options.view;
+    // Validate the viewport before edits or writes, not after.
+    if (![8,16,32].includes(width) || !Number.isSafeInteger(offset) || offset<0) throw new Error("Некорректное смещение.");
+    let selected;
+    if (action==="edit") hex.edit(start,count,text);
+    else if (action==="undo" || action==="redo") selected=hex.step(action==="redo");
+    else if (action==="copy") { clipboard.writeText(hex.copy(start,count)); return {copied:true}; }
+    else if (action==="find") {
+        const found=hex.find(text,start);
+        if (found.offset<0) return {notFound:true};
+        return {...hex.page(found.offset,width),selected:found.offset,count:found.count};
+    } else if (action==="save" || action==="saveAs") {
+        if (!await saveHex(action==="saveAs")) return null;
+    } else if (action!=="page") throw new Error("Неизвестная команда Hex.");
+    return {...hex.page(selected ?? offset,width),selected};
+}
+
 function installIPC() {
+    handle("hex", (action,options) => fileAction(()=>hexAction(action,options)));
     handle("initial", state);
     handle("text-clipboard", text => {
         if (text === undefined) {
@@ -481,6 +548,7 @@ function installIPC() {
                 const initial = documents.get(selected[group]);
                 const replaceBlank = members(group).length === 1 && initial && !initial.file && !initial.dirty;
                 if (!replaceBlank && documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
+                if (samePath(hex?.file,real)) throw new Error("Этот файл уже открыт в Hex-редакторе.");
                 const opened = await fromDisk(real,entry.encoding === "windows1251" ? entry.encoding : undefined);
                 if (replaceBlank && (await liveTab(initial.id))?.text === initial.text) documents.delete(initial.id);
                 else if (documents.size >= tabLimit) throw new Error("Слишком много открытых вкладок.");
@@ -543,6 +611,7 @@ function installMenu() {
             {label:"Открыть последнюю закрытую вкладку",accelerator:"CmdOrCtrl+Shift+T",click:command("reopen")},
             {label:"Открыть…", accelerator:"CmdOrCtrl+O", click:command("open")},
             {label:"Открыть в Windows-1251…",click:command("open1251")},
+            {label:"Открыть в Hex…",click:command("openHex")},
             {label:"Проекты…",click:command("projects")},
             {label:"Сохранить", accelerator:"CmdOrCtrl+S", click:command("save")},
             {label:"Сохранить всё", click:command("saveAll")},
@@ -904,6 +973,7 @@ app.whenReady().then(async () => {
             if (quitConfirmed) return;
             event.preventDefault();
             fileAction(async () => {
+                if (!await confirmHexClose()) return;
                 const tabs = await liveDirty();
                 if (tabs.length) {
                     const choice = await closeChoice();
@@ -917,7 +987,10 @@ app.whenReady().then(async () => {
                 }
                 quitConfirmed = true;
                 win.close();
-            }).catch(error=>win.webContents.send("prism:notice",error.message));
+            }).catch(error=>{
+                if (hex) win.webContents.send("prism:hex-error",error.message);
+                else win.webContents.send("prism:notice",error.message);
+            });
         });
         installMenu();
         await win.loadURL(editorURL);
