@@ -358,6 +358,24 @@ function createEditorTools(scope,revealSource) {
 
 const columnGraphemes = new Intl.Segmenter(undefined,{granularity:"grapheme"});
 const rectangleLimit = 512, rectangleColumnLimit = 65536;
+const rectangleStates = new WeakMap();
+const rectangleKeys = new Set(["ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home","End","PageUp","PageDown"]);
+
+function rectangleDocument(input) {
+    const original=input.value, rows=original.split("\n");
+    let offset=0;
+    const starts=rows.map(row=>{const start=offset; offset+=row.length+1; return start;});
+    return {original,rows,starts};
+}
+
+function rectangleColumnAt(row,offset,tabWidth) {
+    let column=0;
+    for (const {segment,index} of columnGraphemes.segment(row)) {
+        if (index+segment.length>offset || column>=rectangleColumnLimit) break;
+        column+=segment==="\t" ? tabWidth-column%tabWidth : 1;
+    }
+    return Math.min(rectangleColumnLimit,column);
+}
 
 function rectangleBoundary(row,goal,trailing,tabWidth) {
     let column=0, offset=0;
@@ -373,7 +391,7 @@ function rectangleBoundary(row,goal,trailing,tabWidth) {
 
 function createRectangle() {
     // One overlay per pane, but the live rectangle belongs to the textarea/document.
-    const states=new WeakMap(), metrics=document.createElement("canvas").getContext("2d");
+    const metrics=document.createElement("canvas").getContext("2d");
     const overlay=document.createElement("div");
     overlay.className="rectangle-selection";
     overlay.hidden=true;
@@ -381,10 +399,10 @@ function createRectangle() {
     document.querySelector("#buffers").append(overlay);
     let drag, frame=0;
     function selection(input) {
-        const state=input && states.get(input);
+        const state=input && rectangleStates.get(input);
         return state?.original===input?.value ? state : null;
     }
-    function clear(input) { if(input) states.delete(input); overlay.hidden=true; }
+    function clear(input) { if(input) rectangleStates.delete(input); overlay.hidden=true; }
     function geometry(input) {
         const css=getComputedStyle(input), box=input.getBoundingClientRect();
         metrics.font=css.fontSize+" "+css.fontFamily;
@@ -406,7 +424,7 @@ function createRectangle() {
         }
         return hit ? column+Math.max(0,Math.round((goal-x)/g.unit)) : x+Math.max(0,goal-column)*g.unit;
     }
-    function point(input,pointX,pointY,rows,g) {
+    function point(pointX,pointY,rows,g) {
         const row=Math.min(rows.length-1,Math.max(0,Math.floor((pointY-g.box.top-g.top)/g.line)));
         return {row,column:Math.min(rectangleColumnLimit,columns(rows[row],Math.max(0,pointX-g.box.left-g.left),g,true))};
     }
@@ -429,9 +447,9 @@ function createRectangle() {
         overlay.replaceChildren(...bars);
         overlay.hidden=bars.length===0;
     }
-    function update(input,x,y) {
-        const {anchor,rows,starts,original}=drag, g=geometry(input);
-        const end=point(input,x,y,rows,g);
+    function update(input,{anchor,rows,starts,original},end,g) {
+        end.row=Math.max(0,Math.min(rows.length-1,end.row));
+        end.column=Math.max(0,Math.min(rectangleColumnLimit,end.column));
         end.row=Math.max(anchor.row-rectangleLimit+1,Math.min(anchor.row+rectangleLimit-1,end.row));
         const left=Math.min(anchor.column,end.column),right=Math.max(anchor.column,end.column);
         const ranges=[];
@@ -442,9 +460,43 @@ function createRectangle() {
                 left:a.offset===row.length?left:a.column,right:b.offset===row.length?Math.max(right,b.column):b.column,
                 padding:a.offset===row.length?Math.max(0,left-a.column):0});
         }
-        states.set(input,{original,rows,ranges});
+        rectangleStates.set(input,{original,rows,starts,anchor,end,ranges});
         draw(input);
     }
+    function updatePointer(input) {
+        const g=geometry(input);
+        update(input,drag,point(drag.x,drag.y,drag.rows,g),g);
+    }
+    function extend(input,key) {
+        const g=geometry(input), state=selection(input) ?? rectangleDocument(input);
+        const {rows,starts}=state;
+        const caret=input.selectionDirection==="backward" ? input.selectionStart : input.selectionEnd;
+        const row=lineNumber(starts,caret);
+        const anchor=state.anchor ?? {row,column:rectangleColumnAt(rows[row],caret-starts[row],g.tabWidth)};
+        const end={...(state.end ?? anchor)};
+        const page=Math.max(1,Math.floor(input.clientHeight/g.line)-1);
+        switch (key) {
+        case "ArrowLeft": end.column--; break;
+        case "ArrowRight": end.column++; break;
+        case "ArrowUp": end.row--; break;
+        case "ArrowDown": end.row++; break;
+        case "PageUp": end.row-=page; break;
+        case "PageDown": end.row+=page; break;
+        case "Home": end.column=0; break;
+        case "End": end.column=rectangleColumnAt(rows[end.row],rows[end.row].length,g.tabWidth); break;
+        }
+        update(input,{...state,anchor},end,g);
+        const at=starts[end.row]+rectangleBoundary(rows[end.row],end.column,false,g.tabWidth).offset;
+        input.setSelectionRange(at,at);
+        const y=parseFloat(getComputedStyle(input).paddingTop)+end.row*g.line;
+        if (y<input.scrollTop) input.scrollTop=y;
+        else if (y+g.line>input.scrollTop+input.clientHeight) input.scrollTop=y+g.line-input.clientHeight;
+        const x=columns(rows[end.row],end.column,g)+parseFloat(getComputedStyle(input).paddingLeft);
+        if (x<input.scrollLeft) input.scrollLeft=x;
+        else if (x+g.unit>input.scrollLeft+input.clientWidth) input.scrollLeft=x+g.unit-input.clientWidth;
+        draw(input);
+    }
+
     function stop(input) {
         if(drag?.input!==input) return;
         const id=drag.id;
@@ -456,7 +508,7 @@ function createRectangle() {
         const {input,x,y}=drag, {left,right,top,bottom}=input.getBoundingClientRect();
         const delta=(value,min,max)=>Math.max(-45,Math.min(45,value<min?value-min:value>max?value-max:0));
         const dx=delta(x,left,right), dy=delta(y,top,bottom);
-        if(dx || dy) {input.scrollBy(dx,dy); update(input,x,y);}
+        if(dx || dy) {input.scrollBy(dx,dy); updatePointer(input);}
         frame=requestAnimationFrame(autoscroll);
     }
     function down(event) {
@@ -464,26 +516,30 @@ function createRectangle() {
         if(!event.altKey || event.button!==0) {clear(input); return;}
         event.preventDefault();
         input.focus();
-        const original=input.value, rows=original.split("\n");
-        let offset=0;
-        const starts=rows.map(row=>{const start=offset; offset+=row.length+1; return start;});
-        const g=geometry(input), anchor=point(input,event.clientX,event.clientY,rows,g);
+        const data=rectangleDocument(input), {rows,starts}=data;
+        const g=geometry(input), anchor=point(event.clientX,event.clientY,rows,g);
         const start=starts[anchor.row]+rectangleBoundary(rows[anchor.row],anchor.column,false,g.tabWidth).offset;
         input.setSelectionRange(start,start);
-        drag={input,anchor,rows,starts,original,id:event.pointerId,x:event.clientX,y:event.clientY};
+        drag={...data,input,anchor,id:event.pointerId,x:event.clientX,y:event.clientY};
         input.setPointerCapture(event.pointerId);
-        update(input,drag.x,drag.y);
+        updatePointer(input);
         frame=requestAnimationFrame(autoscroll);
     }
     function move(event) {
         if(drag?.id!==event.pointerId) return;
         drag.x=event.clientX; drag.y=event.clientY;
-        update(event.currentTarget,drag.x,drag.y);
+        updatePointer(event.currentTarget);
     }
     function up(event) {if(drag?.id===event.pointerId) stop(event.currentTarget);}
     function edit(event) {stop(event.currentTarget); clear(event.currentTarget);}
     function key(event) {
         const input=event.currentTarget;
+        if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.isComposing && rectangleKeys.has(event.key)) {
+            event.preventDefault();
+            stop(input);
+            extend(input,event.key);
+            return;
+        }
         if(!selection(input) || ["Alt","Control","Shift","Meta"].includes(event.key) || (event.altKey && event.key.toLowerCase()==="c")) return;
         if(event.key==="Escape") event.preventDefault();
         edit(event);
@@ -498,16 +554,18 @@ function createRectangle() {
     }};
 }
 
+// Bound the text allocation here; Save checks bytes in the document's actual encoding.
+const columnEditLimit = 4 * 1024 * 1024;
+const columnSizeError = "Текст после вставки слишком большой для редактора столбца.";
+
 function rectangleEdit(original,ranges,values) {
-    const encoder=new TextEncoder(), sizes=new Map();
-    let budget=4*1024*1024-encoder.encode(original).length;
-    ranges.forEach(({at,remove,padding},i)=>{
+    let budget=columnEditLimit-original.length;
+    ranges.forEach(({remove,padding},i)=>{
         const value=values[i];
         if(!value || /[\0\r\n\v\f\u0085\u2028\u2029]/.test(value)) throw Error("Введите непустую строку без переносов.");
-        if(!sizes.has(value)) sizes.set(value,encoder.encode(value).length);
-        budget+=encoder.encode(original.slice(at,at+remove)).length-padding-sizes.get(value);
+        budget+=remove-padding-value.length;
     });
-    if(budget<0) throw Error("После вставки документ превысит 4 МБ.");
+    if(budget<0) throw Error(columnSizeError);
     return spliceColumnEdits(original,ranges.map(({at,remove,padding},i)=>({at,remove,text:" ".repeat(padding)+values[i]})));
 }
 
@@ -544,8 +602,7 @@ function columnEdit(original,from,caret,rows,values) {
     const step=(column,grapheme)=>column+(grapheme==="\t"?4-column%4:1);
     let column=0;
     for (const {segment} of columnGraphemes.segment(original.slice(from,caret))) column=step(column,segment);
-    const encoder=new TextEncoder(), sizes=new Map();
-    let budget=4*1024*1024-encoder.encode(original).length, offset=from;
+    let budget=columnEditLimit-original.length, offset=from;
     const changes=rows.map((row,index)=>{
         const value=values[index];
         if (!value || /[\0\r\n\v\f\u0085\u2028\u2029]/.test(value)) throw Error("Введите непустую строку без переносов.");
@@ -557,9 +614,8 @@ function columnEdit(original,from,caret,rows,values) {
             display=next; local+=segment.length;
         }
         const remove=Number(after>0);
-        if (!sizes.has(value)) sizes.set(value,encoder.encode(value).length);
-        budget-=column-display+after+sizes.get(value)-remove;
-        if (budget<0) throw Error("После вставки документ превысит 4 МБ.");
+        budget-=column-display+after+value.length-remove;
+        if (budget<0) throw Error(columnSizeError);
         const change={at:offset+local,remove,text:" ".repeat(column-display)+value+" ".repeat(after)};
         offset+=row.length+1;
         return change;
