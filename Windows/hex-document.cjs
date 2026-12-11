@@ -12,6 +12,12 @@ function hexBytes(value) {
     return Buffer.from(digits,"hex");
 }
 
+function pageStart(offset,width,length) {
+    if (!widths.includes(width) || !Number.isSafeInteger(offset) || offset<0) throw new Error("Некорректное смещение.");
+    const size=pageRows*width;
+    return Math.floor(Math.min(offset,Math.max(0,length-1))/size)*size;
+}
+
 class HexDocument {
     #undo = [];
     #redo = [];
@@ -23,10 +29,8 @@ class HexDocument {
     }
 
     page(offset,width) {
-        if (!widths.includes(width) || !Number.isSafeInteger(offset) || offset<0) throw new Error("Некорректное смещение.");
-        const size = pageRows*width;
-        const start = Math.floor(Math.min(offset,Math.max(0,this.bytes.length-1))/size)*size;
-        return {file:this.file,length:this.bytes.length,start, bytes:Array.from(this.bytes.subarray(start,start+size)),
+        const start=pageStart(offset,width,this.bytes.length);
+        return {file:this.file,length:this.bytes.length,start, bytes:Array.from(this.bytes.subarray(start,start+pageRows*width)),
             dirty:this.dirty,undo:this.#undo.length>0,redo:this.#redo.length>0};
     }
 
@@ -88,4 +92,46 @@ class HexDocument {
     }
 }
 
-module.exports={HexDocument,hexLimit};
+class HexComparison {
+    constructor(document,otherFile,other) {
+        this.document=document;
+        this.base=document.bytes;
+        this.otherFile=otherFile;
+        this.other=other;
+        this.length=Math.max(this.base.length,other.length);
+        this.identical=this.base.equals(other);
+    }
+
+    page(offset,width) {
+        const start=pageStart(offset,width,this.length), end=start+pageRows*width;
+        return {file:this.document.file,length:this.length,start,dirty:this.document.dirty,
+            bytes:Array.from(this.base.subarray(start,end)), otherBytes:Array.from(this.other.subarray(start,end)),
+            otherFile:this.otherFile, baseLength:this.base.length, otherLength:this.other.length, identical:this.identical};
+    }
+
+    // Scan in chunks instead of allocating an object for every changed run.
+    async difference(offset,step) {
+        if (this.identical) return null;
+        const {base,other,length}=this;
+        if (!Number.isSafeInteger(offset) || offset< -1 || offset>length) throw new Error("Некорректное смещение.");
+        const differs=i=>base[i]!==other[i];
+        let index=offset, budget=0;
+        const scan=async (direction,different)=>{
+            while (index>=0 && index<length && differs(index)===different) {
+                index+=direction;
+                if (++budget===262144) {
+                    budget=0;
+                    await new Promise(resolve=>setImmediate(resolve));
+                }
+            }
+        };
+        await scan(step,true);
+        if (index===offset) index+=step;
+        await scan(step,false);
+        if (index<0 || index>=length) return null;
+        if (step<0) { await scan(-1,true); index++; }
+        return index;
+    }
+}
+
+module.exports={HexDocument,HexComparison,hexLimit};

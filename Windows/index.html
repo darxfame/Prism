@@ -90,31 +90,39 @@
       <div id="hex-summary"></div>
       <div class="hex-controls">
         <label>Смещение (HEX) <input name="offset" value="0" maxlength="10" spellcheck="false"></label>
-        <label>Длина (байт) <input name="count" type="number" min="0" max="67108864" value="1"></label>
+        <label data-hex-edit>Длина (байт) <input name="count" type="number" min="0" max="67108864" value="1"></label>
         <button type="button" data-hex="go">Перейти</button>
         <label>Байт в строке <select name="width"><option>8</option><option selected>16</option><option>32</option></select></label>
         <button type="button" data-hex="previous">Пред.</button>
         <button type="button" data-hex="next">След.</button>
       </div>
+      <div class="hex-controls">
+        <button type="button" data-hex="compare" data-hex-edit>Сравнить с файлом…</button>
+        <button type="button" data-hex="diffPrevious" data-hex-diff hidden>Пред. отличие</button>
+        <button type="button" data-hex="diffNext" data-hex-diff hidden>След. отличие</button>
+        <button type="button" data-hex="compareEnd" data-hex-diff hidden>Вернуться к редактированию</button>
+        <button type="button" data-hex="close">Закрыть</button>
+      </div>
+      <div id="hex-comparison" data-hex-diff hidden></div>
       <div class="hex-table">
         <table aria-label="Байты файла">
-          <thead><tr><th scope="col">Смещение</th><th scope="col">HEX</th><th scope="col">ASCII</th></tr></thead>
+          <thead><tr><th scope="col">Смещение</th><th scope="col" id="hex-base-heading">HEX</th><th scope="col" id="hex-ascii-heading">ASCII</th><th scope="col" data-hex-diff hidden>B · HEX</th><th scope="col" data-hex-diff hidden>B · ASCII</th></tr></thead>
           <tbody id="hex-rows"></tbody>
         </table>
       </div>
-      <div class="hex-controls">
+      <div class="hex-controls" data-hex-edit>
         <label class="hex-grow">Байты для поиска <input name="findBytes" maxlength="12288" spellcheck="false"></label>
         <button type="button" data-hex="find">Найти от смещения</button>
+        <button type="button" data-hex="findNext">Следующее совпадение</button>
         <button type="button" data-hex="copy">Копировать HEX</button>
       </div>
-      <label>Новые байты (HEX) <textarea name="patch" rows="2" maxlength="12288" spellcheck="false" placeholder="Например, 00 FF 0D 0A"></textarea></label>
-      <div class="hex-controls">
+      <label data-hex-edit>Новые байты (HEX) <textarea name="patch" rows="2" maxlength="12288" spellcheck="false" placeholder="Например, 00 FF 0D 0A"></textarea></label>
+      <div class="hex-controls" data-hex-edit>
         <button type="button" data-hex="edit">Заменить диапазон</button>
         <button type="button" data-hex="undo">Отменить правку</button>
         <button type="button" data-hex="redo">Повторить</button>
         <button type="button" data-hex="save">Сохранить</button>
         <button type="button" data-hex="saveAs">Сохранить как…</button>
-        <button type="button" data-hex="close">Закрыть</button>
       </div>
       <output aria-live="polite"></output>
     </form>

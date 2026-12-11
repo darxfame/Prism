@@ -168,4 +168,11 @@ footer { display:flex; gap:12px; padding:5px 12px; border-top: 1px solid var(--l
 .hex-byte-row button { min-width:3ch; padding:1px 3px; margin:0; font:inherit; border:0; }
 .hex-byte-row span { display:inline-block; min-width:3ch; }
 .hex-byte-row button[aria-pressed="true"], .hex-table span[data-selected="true"] { background:var(--muted); color:var(--canvas); }
+#hex-comparison { overflow-wrap:anywhere; }
+.hex-comparing .hex-byte-row :is(button,span) { min-width:2.5ch; padding-inline:1px; }
+.hex-comparing td:nth-child(4), .hex-comparing th:nth-child(4) { border-inline-start:1px solid var(--line); }
+.hex-table [data-difference] {
+    background:light-dark(#ffe0a6,#64451f); color:light-dark(#4a320e,#ffebc5);
+}
+.hex-table [data-difference][aria-pressed="true"], .hex-table [data-difference][data-selected="true"] { outline:1px solid currentColor; outline-offset:-1px; }
 #hex-editor textarea { width:100%; min-height:40px; padding:4px; background:var(--canvas); color:inherit; font:13px/ui-monospace,monospace; }

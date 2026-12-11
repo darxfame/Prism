@@ -8,7 +8,7 @@ const { createHash, randomUUID } = require("node:crypto");
 const { literalPattern, matches, folderEntries, fileLimit, resultLimit, byteBudget } = require("./workspace-search.cjs");
 const { readFile, resolveLocal, decode, encode, formats, replaceFile, diagram, textLimit } = require("./files.cjs");
 
-const {HexDocument,hexLimit} = require("./hex-document.cjs");
+const {HexDocument,HexComparison,hexLimit} = require("./hex-document.cjs");
 
 const editorURL = "prism://editor/index.html";
 const previewURL = "prism://preview/Preview.html";
@@ -31,7 +31,7 @@ const types = {".html":"text/html; charset=utf-8", ".js":"text/javascript; chars
 const imageExtensions = new Set([".png",".jpg",".jpeg",".gif",".webp",".svg",".bmp"]);
 const markdownExtensions = ["md","markdown","mdown","mkd","mkdn"];
 const filters = [{name:"Markdown и текст", extensions:[...markdownExtensions,"txt"]}, {name:"Все файлы", extensions:["*"]}];
-let hex;
+let hex, hexComparison;
 let win, current, revision = 0, busy = false, quitConfirmed = false, startupError;
 let nextDocument = 0, focus = 0, searchGeneration = 0, searchHits = [];
 const documents = new Map(), selected = [null,null], closed = [], tabLimit = 32;
@@ -428,13 +428,34 @@ async function hexAction(action,options={}) {
     if (!hex) throw new Error("Нет открытого Hex-файла.");
     if (action==="close") {
         if (!await confirmHexClose()) return null;
-        hex=null;
+        hex=hexComparison=null;
         return {closed:true};
     }
     const {width,start,count,text}=options;
     const offset=options.view;
     // Validate the viewport before edits or writes, not after.
     if (![8,16,32].includes(width) || !Number.isSafeInteger(offset) || offset<0) throw new Error("Некорректное смещение.");
+    if (action==="compare" && !hexComparison) {
+        const {canceled,filePaths}=await dialog.showOpenDialog(win,{title:"Выбрать файл для сравнения байтов",properties:["openFile"]});
+        if (canceled) return null;
+        const file=await fs.realpath(filePaths[0]);
+        const comparison=new HexComparison(hex,file,await readFile(file,hexLimit));
+        const first=await comparison.difference(-1,1);
+        hexComparison=comparison;
+        return {...comparison.page(first ?? 0,width),selected:first ?? 0};
+    }
+    if (hexComparison) {
+        if (action==="compareEnd") {
+            hexComparison=null;
+            return hex.page(offset,width);
+        }
+        if (action==="page") return hexComparison.page(offset,width);
+        if (action==="diffPrevious" || action==="diffNext") {
+            const found=await hexComparison.difference(start,action==="diffPrevious" ? -1 : 1);
+            return found===null ? {edge:true} : {...hexComparison.page(found,width),selected:found};
+        }
+        throw new Error("Сравнение доступно только для просмотра.");
+    }
     let selected;
     if (action==="edit") hex.edit(start,count,text);
     else if (action==="undo" || action==="redo") selected=hex.step(action==="redo");
