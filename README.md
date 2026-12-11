@@ -1,10 +1,27 @@
 # Prism
 
-![Prism — Markdown, JSON и SQL. Иллюстрация редактора с исходником и предпросмотром рядом](Docs/prism-hero.jpg)
+Редактор Markdown, JSON и SQL для macOS. Версия для Windows поддерживает Markdown и текстовые файлы, но пока не повторяет все возможности macOS.
 
-Нативный редактор Markdown, JSON и SQL для macOS.
+## Скачать
 
-[GitHub Releases](https://github.com/darxfame/Prism/releases) · [Сборки GitHub Actions](https://github.com/darxfame/Prism/actions) · [План Prism](PLAN.md)
+| Платформа | Сборка | Скачивания |
+| --- | --- | --- |
+| Windows x64 | [EXE](https://github.com/darxfame/Prism/releases/latest/download/Prism-Windows-x64.exe) | ![Скачивания](https://img.shields.io/github/downloads/darxfame/Prism/latest/Prism-Windows-x64.exe?displayAssetName=false&label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B8%D0%B2%D0%B0%D0%BD%D0%B8%D1%8F&color=2e7d5b) |
+| macOS 15+ · Apple Silicon | [ZIP](https://github.com/darxfame/Prism/releases/latest/download/Prism-macOS-arm64.zip) | ![Скачивания](https://img.shields.io/github/downloads/darxfame/Prism/latest/Prism-macOS-arm64.zip?displayAssetName=false&label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B8%D0%B2%D0%B0%D0%BD%D0%B8%D1%8F&color=2e7d5b) |
+
+Счётчики показывают скачивания EXE и ZIP последнего стабильного релиза, а не число пользователей. При выходе новой версии они переключаются на неё.
+
+[Все релизы](https://github.com/darxfame/Prism/releases) · [Что работает в Windows](Windows/README.md) · [Сборки GitHub Actions](https://github.com/darxfame/Prism/actions) · [План Prism](PLAN.md)
+
+## Как выглядит Prism
+
+### Windows
+
+![Prism в Windows: исходник Markdown слева, предпросмотр с чек-листом и таблицей справа](Docs/prism-windows.png)
+
+### macOS
+
+![Prism в macOS: исходник Markdown слева, предпросмотр с чек-листом и таблицей справа](Docs/prism-macos.jpg)
 
 ## Возможности
 
@@ -13,12 +30,6 @@
 - **Большие JSON и JSON-RPC.** Дерево и исходник в одном окне, форматирование, минификация и проверка синтаксиса с переходом к ошибке.
 - **SQL и обычные текстовые файлы.** Подсветка, дополнение ключевых слов и пробный запуск SQL в SQLite-базе в памяти.
 - **Сравнение и история.** Отметьте вкладки для сравнения, переходите между отличиями или восстановите документ из локальной истории за 24 часа.
-
-## Windows
-
-[Скачать Windows x64 EXE](https://github.com/darxfame/Prism/releases/latest/download/Prism-Windows-x64.exe) · [Что работает и как собрать](Windows/README.md)
-
-Это предварительная версия для Markdown, а не полный перенос macOS-редактора.
 
 ## Установка macOS
 
