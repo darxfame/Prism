@@ -52,26 +52,26 @@ function createEditorTools(scope,revealSource) {
         gutter.replaceChildren(...rows);
     }
 
-    function replace(start, end, text, select = false, marks) {
-        rectangle.clear(editor);
-        if (editor.value.slice(start,end) === text) return;
-        const bookmarks = lineBookmarks.get(editor);
+    function replace(start, end, text, select = false, marks,input=editor) {
+        rectangle.clear(input);
+        if (input.value.slice(start,end) === text) return;
+        const bookmarks = lineBookmarks.get(input);
         if (bookmarks) bookmarks.edit={start,end,marks};
-        editor.focus();
-        editor.setSelectionRange(start,end);
+        input.focus();
+        input.setSelectionRange(start,end);
         // Chromium preserves the native Undo stack for insertText, unlike assigning value or setRangeText.
         if (document.execCommand(text ? "insertText" : "delete", false, text) && select) {
-            editor.setSelectionRange(start,start+text.length);
+            input.setSelectionRange(start,start+text.length);
         }
         if (bookmarks) bookmarks.edit=null;
     }
 
     // Literal replacements and column fills don't add or remove any line breaks.
-    function replacePreservingLines(start, end, text) {
-        const saved=lineBookmarks.get(editor)?.marks;
+    function replacePreservingLines(start, end, text,input=editor) {
+        const saved=lineBookmarks.get(input)?.marks;
         let marks;
         if (saved?.size) {
-            const before=editor.value, after=before.slice(0,start)+text+before.slice(end);
+            const before=input.value, after=before.slice(0,start)+text+before.slice(end);
             marks=new Set();
             let from=0, to=0;
             for (const at of [...saved].sort((a,b)=>a-b)) {
@@ -84,7 +84,7 @@ function createEditorTools(scope,revealSource) {
                 marks.add(to);
             }
         }
-        replace(start,end,text,false,marks);
+        replace(start,end,text,false,marks,input);
     }
 
     function editLines(command) {
@@ -422,7 +422,13 @@ function createEditorTools(scope,revealSource) {
         }
         refresh();
     }
-    return {refresh,setEditor,setNumbers(value) { showNumbers = value; refresh(); },command(name) {
+    function replaceWorkspaceRange(input,edit) {
+        const syncMarks=event=>updateBookmarks(input,event.inputType);
+        if (input!==editor) input.addEventListener("input",syncMarks);
+        try { replacePreservingLines(edit.from,edit.to,edit.text,input); }
+        finally { input.removeEventListener("input",syncMarks); }
+    }
+    return {refresh,setEditor,replaceWorkspaceRange,setNumbers(value) { showNumbers = value; refresh(); },command(name) {
         if (!Object.hasOwn(actions,name)) return false;
         if (editor) actions[name]();
         return true;

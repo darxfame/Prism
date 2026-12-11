@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld("prism", {
     open: (group,format) => ipcRenderer.invoke("prism:open", group, format),
     save: (id, text, as, format) => ipcRenderer.invoke("prism:save", id, text, as, format),
     search: (...args) => ipcRenderer.invoke("prism:workspace-search", ...args),
+    replacementDetails: (id,index,page) => ipcRenderer.invoke("prism:workspace-replacement-details",id,index,page),
+    replaceWorkspace: (id,indices) => ipcRenderer.invoke("prism:workspace-replace",id,indices),
     projects: () => ipcRenderer.invoke("prism:projects"),
     editProject: (action,id,value) => ipcRenderer.invoke("prism:edit-project",action,id,value),
     jump: (generation,index) => ipcRenderer.invoke("prism:workspace-jump", generation,index),

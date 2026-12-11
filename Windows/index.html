@@ -131,6 +131,7 @@
     <form>
       <h2 id="workspace-search-title">Поиск по вкладкам и файлам</h2>
       <input name="query" type="search" required maxlength="256" placeholder="Найти" aria-label="Найти">
+      <label>Заменить на <input name="replacement" maxlength="4096" placeholder="Пустое поле удаляет совпадения"></label>
       <label>Область
         <select name="scope">
           <option value="tabs">Открытые вкладки</option>
@@ -167,10 +168,22 @@
       </div>
       <div class="column-actions">
         <button type="submit">Найти все</button>
+        <button type="button" id="workspace-replace-preview">Предпросмотр замены</button>
         <button type="button" id="workspace-search-close">Закрыть</button>
       </div>
       <output id="workspace-search-status" aria-live="polite"></output>
       <ol id="workspace-search-results" aria-label="Совпадения"></ol>
+      <section id="workspace-replacement" aria-label="Предпросмотр замены" hidden>
+        <p>Отметьте файлы для замены. Вкладки останутся несохранёнными; закрытые файлы будут записаны на диск.</p>
+        <ul id="workspace-replacement-files" aria-label="Файлы для замены"></ul>
+        <div class="column-actions">
+          <button type="button" id="workspace-replacement-prev">Пред. совпадения</button>
+          <button type="button" id="workspace-replacement-next">След. совпадения</button>
+        </div>
+        <ol id="workspace-replacement-details" aria-label="До и после"></ol>
+        <button type="button" id="workspace-replacement-apply">Применить к отмеченным</button>
+      </section>
+      <ul id="workspace-replacement-failures" aria-label="Пропущенные файлы" hidden></ul>
     </form>
   </dialog>
   <dialog id="go-to-line" class="column-dialog" aria-labelledby="go-to-line-title">

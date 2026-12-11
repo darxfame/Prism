@@ -176,3 +176,15 @@ footer { display:flex; gap:12px; padding:5px 12px; border-top: 1px solid var(--l
 }
 .hex-table [data-difference][aria-pressed="true"], .hex-table [data-difference][data-selected="true"] { outline:1px solid currentColor; outline-offset:-1px; }
 #hex-editor textarea { width:100%; min-height:40px; padding:4px; background:var(--canvas); color:inherit; font:13px/ui-monospace,monospace; }
+
+#buffers textarea.workspace-edit-target { left:-10000px !important; top:0 !important; width:320px; height:120px; }
+#workspace-replacement { display:grid; gap:7px; }
+#workspace-replacement p { margin:0; }
+#workspace-replacement-files, #workspace-replacement-details, #workspace-replacement-failures {
+    margin:0; padding:0; list-style:none; overflow:auto; max-height:26vh;
+}
+#workspace-replacement-files li { display:flex; align-items:center; gap:6px; margin-bottom:3px; }
+#workspace-replacement-files button { text-align:left; overflow-wrap:anywhere; }
+#workspace-replacement-details li { padding:5px 0; border-top:1px solid var(--line); }
+#workspace-replacement-details code { white-space:pre-wrap; overflow-wrap:anywhere; }
+#workspace-replacement-details mark { background:var(--line); color:inherit; }

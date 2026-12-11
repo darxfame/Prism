@@ -14,11 +14,12 @@ function literalPattern(query, matchCase, wholeWord) {
     return new RegExp(wholeWord ? "(?<!"+word+")"+literal+"(?!"+word+")" : literal, matchCase ? "gu" : "giu");
 }
 
-function matches(text, pattern, limit) {
+function matches(text, pattern, limit, replacement) {
     const results = [];
     let line = 1, start = 0, end = text.indexOf("\n");
     pattern.lastIndex = 0;
     for (const match of text.matchAll(pattern)) {
+        if (match[0]===replacement) continue;
         while (end !== -1 && end < match.index) {
             start = end+1;
             end = text.indexOf("\n",start);
@@ -26,10 +27,33 @@ function matches(text, pattern, limit) {
         }
         const snippet = Math.max(start,match.index-45);
         results.push({start:match.index,value:match[0],line,column:match.index-start+1,
-            snippet:(snippet>start?"…":"")+text.slice(snippet,Math.min(end===-1?text.length:end,match.index+125))});
+            snippet:(snippet>start?"…":"")+text.slice(snippet,Math.min(end===-1?text.length:end,match.index+125)),
+            ...(replacement===undefined ? {} : {beforeContext:text.slice(snippet,match.index),
+                afterContext:text.slice(match.index+match[0].length,Math.min(end===-1?text.length:end,match.index+match[0].length+45))})});
         if (results.length >= limit) break;
     }
     return results;
+}
+
+const replacementLimit=20000;
+
+function literalReplacement(value) {
+    if (typeof value!=="string" || value.length>4096 || /[\0\r\n\v\f\u0085\u2028\u2029]/.test(value)
+        || !value.isWellFormed()) throw new Error("Введите до 4096 символов замены без переносов строк.");
+    return value;
+}
+
+function applyLiteral(text,ranges,value,limit) {
+    const from=ranges[0].start, parts=[];
+    let cursor=from, length=text.length;
+    for (const {start,value:before} of ranges) {
+        if (start<cursor || text.slice(start,start+before.length)!==before) throw new Error("Исходный текст изменился.");
+        length+=value.length-before.length;
+        if (length>limit) throw new Error("После замены файл превысит 4 МБ.");
+        parts.push(text.slice(cursor,start),value);
+        cursor=start+before.length;
+    }
+    return {from,to:cursor,text:parts.join("")};
 }
 
 async function folderEntries(root, recursive, extensions) {
@@ -52,4 +76,4 @@ async function folderEntries(root, recursive, extensions) {
     return {paths, skipped, limited:false};
 }
 
-module.exports = {literalPattern, matches, folderEntries, fileLimit, resultLimit, byteBudget};
+module.exports = {literalPattern, literalReplacement, applyLiteral, replacementLimit, matches, folderEntries, fileLimit, resultLimit, byteBudget};

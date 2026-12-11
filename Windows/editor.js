@@ -8,7 +8,7 @@ const modes = [...document.querySelectorAll("button[data-view]")];
 const groupTemplate = $("group-template");
 const editorTemplate = groupTemplate.content.querySelector("textarea");
 editorTemplate.remove();
-let focused = 0, operation = false, grouped = false, draggedTab = null;
+let focused = 0, operation = false, grouped = false, draggedTab = null, workspaceReplacing=false;
 let showNumbers = localStorage.getItem("prism.lineNumbers") === "1";
 
 function place(parent,node) {
@@ -189,6 +189,7 @@ function updateHeader() {
     updateOutline();
 }
 function focusGroup(index) {
+    if (workspaceReplacing) return;
     if (index===1 && !grouped) return;
     if (focused===index && groups[index].node.dataset.focused==="true") return;
     focused=index;
@@ -206,6 +207,43 @@ function dirty(doc) {
 }
 function workspaceDirty() {
     return [...docs.values()].filter(doc=>doc.savedText!==undefined && doc.input.value!==doc.savedText).map(doc=>doc.id);
+}
+for (const name of ["keydown","pointerdown","click","paste","drop"]) {
+    document.addEventListener(name,event=>{if (workspaceReplacing) event.preventDefault();},true);
+}
+function workspaceBeginReplacement() {
+    if (!searchDialog.open || !operation || searchDialog.getAttribute("aria-busy")!=="true") {
+        throw new Error("Предпросмотр замены больше не открыт.");
+    }
+    workspaceReplacing=true;
+    searchDialog.close();
+}
+
+function workspaceReplaceTab(id,before,edit,savedText,revision,markdown) {
+    const doc=docs.get(id);
+    if (!workspaceReplacing || !doc) return false;
+    const input=doc.input;
+    if (doc.savedText===undefined) {
+        if (before!==savedText) return false;
+        input.value=savedText;
+        Object.assign(doc,{savedText,revision,markdown});
+    }
+    if (input.value!==before) return false;
+    const hidden=input.hidden, selected=[input.selectionStart,input.selectionEnd,input.selectionDirection];
+    if (hidden) {
+        input.classList.add("workspace-edit-target");
+        input.hidden=false;
+    }
+    try {
+        groups[doc.group].editing.replaceWorkspaceRange(input,edit);
+        return input.value===before.slice(0,edit.from)+edit.text+before.slice(edit.to);
+    } finally {
+        if (hidden) {
+            input.hidden=true;
+            input.classList.remove("workspace-edit-target");
+        }
+        input.setSelectionRange(...selected);
+    }
 }
 function workspaceTab(id) {
     const doc=docs.get(id);
@@ -317,10 +355,36 @@ async function fileAction(action,takeFocus = false,done = "") {
 const open = format=>fileAction(()=>window.prism.open(focused,format),true);
 const searchDialog = $("workspace-search"), searchForm = searchDialog.querySelector("form");
 const searchFields = searchForm.elements, searchStatus = $("workspace-search-status"), searchResults = $("workspace-search-results");
+const replacementPanel=$("workspace-replacement"), replacementFiles=$("workspace-replacement-files");
+const replacementRows=$("workspace-replacement-details"), replacementFailures=$("workspace-replacement-failures");
+let replacementPreview;
+function searchOnDisk() { return searchFields.scope.value!=="tabs" && searchFields.diskOnly.checked; }
+function replaceButtons() {
+    const busy=searchDialog.getAttribute("aria-busy")==="true", plan=replacementPreview;
+    $("workspace-replace-preview").disabled=busy || searchOnDisk();
+    $("workspace-replacement-apply").disabled=busy || !plan?.selected.size;
+    $("workspace-replacement-prev").disabled=busy || !plan || plan.page<=0;
+    $("workspace-replacement-next").disabled=busy || !plan || (plan.page+1)*20>=plan.files[plan.index]?.count;
+}
+function clearReplacement() {
+    replacementPreview=undefined;
+    replacementPanel.hidden=true;
+    replacementFiles.replaceChildren();
+    replacementRows.replaceChildren();
+    replacementFailures.hidden=true;
+    replacementFailures.replaceChildren();
+    searchResults.hidden=false;
+    replaceButtons();
+}
+function searchArgs() {
+    const {scope,query,matchCase,wholeWord,recursive,filter,project}=searchFields;
+    return [scope.value,query.value,matchCase.checked,wholeWord.checked,recursive.checked,filter.value,searchOnDisk(),project.value];
+}
 function searchBusy(value) {
     for (const control of searchFields) control.disabled = value;
     for (const button of searchResults.querySelectorAll("button")) button.disabled = value;
     searchDialog.setAttribute("aria-busy", String(value));
+    replaceButtons();
 }
 const projectStatus = $("workspace-project-status");
 let projects = [];
@@ -359,13 +423,15 @@ async function changeProject(action) {
         if (response?.error) throw new Error(response.error);
         if (!response) return;
         projects = response.projects;
+        clearReplacement();
         projectOptions(response.selected);
         if (action==="create") searchFields.projectName.value="";
     } catch (error) { projectStatus.textContent=error.message; }
     finally { searchBusy(false); }
 }
 function openWorkspaceSearch(doc,manageProjects=false) {
-    if (operation) return;
+    if (operation || searchDialog.open) return;
+    clearReplacement();
     const value = doc?.input.value.slice(doc.input.selectionStart,doc.input.selectionEnd);
     if (value && value.length<=256 && !value.includes("\n")) searchFields.query.value = value;
     searchDialog.showModal();
@@ -383,6 +449,7 @@ function updateSearchScope() {
     $("workspace-recursive-option").hidden = scope!=="folder";
     $("workspace-disk-option").hidden = scope==="tabs";
     if (scope==="project") loadProjectOptions();
+    replaceButtons();
 }
 searchFields.scope.addEventListener("change",updateSearchScope);
 searchFields.project.addEventListener("change",showProjectFiles);
@@ -399,9 +466,9 @@ searchDialog.addEventListener("cancel",event=>{
 searchForm.addEventListener("submit",async event=>{
     event.preventDefault();
     if (operation || searchDialog.getAttribute("aria-busy")==="true") return;
-    const {scope,query,matchCase,wholeWord,recursive,filter,diskOnly,project} = searchFields;
-    const savedOnly = scope.value!=="tabs" && diskOnly.checked;
-    const args = [scope.value,query.value,matchCase.checked,wholeWord.checked,recursive.checked,filter.value,savedOnly,project.value];
+    clearReplacement();
+    const savedOnly = searchOnDisk();
+    const args = searchArgs();
     const previous = searchResults.childElementCount ? " Предыдущие результаты сохранены." : "";
     searchStatus.textContent = "Поиск…";
     searchBusy(true);
@@ -424,6 +491,112 @@ searchForm.addEventListener("submit",async event=>{
     } catch (error) { searchStatus.textContent=error.message + previous; }
     finally { searchBusy(false); }
 });
+const replacementInputs=new Set(["scope","query","matchCase","wholeWord","recursive","filter","diskOnly","project","replacement"]);
+for (const event of ["input","change"]) searchForm.addEventListener(event,({target})=>{
+    if (replacementInputs.has(target.name)) clearReplacement();
+});
+function renderReplacementDetails({hits,value}) {
+    replacementRows.replaceChildren(...hits.map(hit=>{
+        const item=document.createElement("li"), heading=document.createElement("strong");
+        heading.textContent="Строка "+hit.line+", столбец "+hit.column;
+        item.append(heading);
+        for (const [label,text] of [["До: ",hit.value],["После: ",value]]) {
+            const row=document.createElement("div"), context=document.createElement("code"), change=document.createElement("mark");
+            change.textContent=text || " (удалено) ";
+            context.append(hit.beforeContext,change,hit.afterContext);
+            row.append(label,context);
+            item.append(row);
+        }
+        return item;
+    }));
+}
+async function showReplacementDetails(index,page) {
+    const plan=replacementPreview;
+    if (!plan) return;
+    searchBusy(true);
+    try {
+        const result=await window.prism.replacementDetails(plan.id,index,page);
+        if (!result || result.error) throw new Error(result?.error || "Предпросмотр недоступен.");
+        plan.index=index;
+        plan.page=page;
+        renderReplacementDetails(result);
+        for (const button of replacementFiles.querySelectorAll("button")) {
+            button.setAttribute("aria-pressed",String(Number(button.value)===index));
+        }
+    } catch (error) { searchStatus.textContent=error.message; }
+    finally { searchBusy(false); }
+}
+async function previewReplacement() {
+    if (operation || searchOnDisk() || searchDialog.getAttribute("aria-busy")==="true") return;
+    clearReplacement();
+    searchBusy(true);
+    searchStatus.textContent="Построение предпросмотра…";
+    try {
+        const result=await window.prism.search(...searchArgs(),searchFields.replacement.value);
+        if (!result) { searchStatus.textContent="Предпросмотр отменён."; return; }
+        if (result.error) throw new Error(result.error);
+        searchStatus.textContent="Замен: "+result.total+" · файлов: "+result.files.length+
+            (result.skipped ? " · не прочитано: "+result.skipped : "");
+        if (!result.files.length) return;
+        replacementPreview={...result,selected:new Set(),index:0,page:0};
+        searchResults.hidden=true;
+        replacementPanel.hidden=false;
+        for (const [index,file] of result.files.entries()) {
+            const row=document.createElement("li"), check=document.createElement("input"), show=document.createElement("button");
+            check.type="checkbox";
+            check.setAttribute("aria-label","Отметить "+(file.file || file.name));
+            check.addEventListener("change",()=>{
+                const selected=replacementPreview?.selected;
+                if (check.checked) selected?.add(index); else selected?.delete(index);
+                replaceButtons();
+            });
+            show.type="button";
+            show.value=index;
+            show.textContent=file.name+" · "+file.count+(file.open ? " · вкладка" : " · запись на диск");
+            show.title=file.file || file.name;
+            show.addEventListener("click",()=>showReplacementDetails(index,0));
+            row.append(check,show);
+            replacementFiles.append(row);
+        }
+        await showReplacementDetails(0,0);
+    } catch (error) { searchStatus.textContent=error.message; }
+    finally { searchBusy(false); }
+}
+async function applyReplacement() {
+    const plan=replacementPreview;
+    if (operation || !plan?.selected.size || searchDialog.getAttribute("aria-busy")==="true") return;
+    operation=true;
+    searchBusy(true);
+    try {
+        const result=await window.prism.replaceWorkspace(plan.id,[...plan.selected]);
+        if (!result) return; // Confirmation cancelled; keep the exact checked plan.
+        if (result.error) throw new Error(result.error);
+        clearReplacement();
+        const message="Вкладок изменено: "+result.edited+" · записано на диск: "+result.written+" · пропущено: "+result.failed.length;
+        searchStatus.textContent=status.textContent=message;
+        replacementFailures.hidden=!result.failed.length;
+        for (const {file,name,message} of result.failed) {
+            const item=document.createElement("li");
+            item.textContent=name+" — "+message;
+            if (file) item.title=file;
+            replacementFailures.append(item);
+        }
+    } catch (error) { searchStatus.textContent=error.message; }
+    finally {
+        if (workspaceReplacing) {
+            workspaceReplacing=false;
+            groups[focused].focus();
+            if (!searchDialog.open) searchDialog.showModal();
+        }
+        operation=false;
+        searchBusy(false);
+    }
+}
+$("workspace-replace-preview").addEventListener("click",previewReplacement);
+$("workspace-replacement-apply").addEventListener("click",applyReplacement);
+$("workspace-replacement-prev").addEventListener("click",()=>showReplacementDetails(replacementPreview.index,replacementPreview.page-1));
+$("workspace-replacement-next").addEventListener("click",()=>showReplacementDetails(replacementPreview.index,replacementPreview.page+1));
+
 async function goToSearchHit(generation,index) {
     if (operation || searchDialog.getAttribute("aria-busy")==="true") return;
     searchBusy(true);
@@ -447,6 +620,7 @@ async function goToSearchHit(generation,index) {
     finally { searchBusy(false); }
 }
 function command(name) {
+    if (workspaceReplacing) return;
     if (hexDialog.open) {
         if (["save","saveAs","close"].includes(name)) runHex(name);
         return;

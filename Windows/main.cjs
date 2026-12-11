@@ -5,7 +5,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
 const { createHash, randomUUID } = require("node:crypto");
-const { literalPattern, matches, folderEntries, fileLimit, resultLimit, byteBudget } = require("./workspace-search.cjs");
+const { literalPattern, literalReplacement, applyLiteral, replacementLimit, matches, folderEntries, fileLimit, resultLimit, byteBudget } = require("./workspace-search.cjs");
 const { readFile, resolveLocal, decode, encode, formats, replaceFile, diagram, textLimit } = require("./files.cjs");
 
 const {HexDocument,HexComparison,hexLimit} = require("./hex-document.cjs");
@@ -33,7 +33,7 @@ const markdownExtensions = ["md","markdown","mdown","mkd","mkdn"];
 const filters = [{name:"Markdown и текст", extensions:[...markdownExtensions,"txt"]}, {name:"Все файлы", extensions:["*"]}];
 let hex, hexComparison;
 let win, current, revision = 0, busy = false, quitConfirmed = false, startupError;
-let nextDocument = 0, focus = 0, searchGeneration = 0, searchHits = [];
+let nextDocument = 0, focus = 0, searchGeneration = 0, searchHits = [], replacementPlan;
 const documents = new Map(), selected = [null,null], closed = [], tabLimit = 32;
 let diagramWork = Promise.resolve();
 let pendingDiagrams = 0;
@@ -298,7 +298,13 @@ async function editProjects(action,id,value) {
     return {projects,selected:project?.id};
 }
 
-async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter, savedOnly, projectID) {
+async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, filter, savedOnly, projectID, replacement) {
+    const preview=replacement!==undefined;
+    if (preview) {
+        replacementPlan=undefined;
+        replacement=literalReplacement(replacement);
+        if (savedOnly===true) throw new Error("Снимите отметку «Только версия на диске» для замены.");
+    }
     const pattern = literalPattern(query,matchCase===true,wholeWord===true);
     if (!["tabs","files","folder","project"].includes(scope)) throw new Error("Неизвестная область поиска.");
     if (typeof filter!=="string" || filter.length>256) throw new Error("Некорректный фильтр расширений.");
@@ -322,8 +328,9 @@ async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, fi
         } else items = filePaths;
     }
     const seen = new Set(), output = [], targets = [];
+    let total=0;
     for (const item of items.slice(0,fileLimit)) {
-        if (remaining<=0 || output.length>=resultLimit) { limited=true; break; }
+        if (remaining<=0 || (!preview && output.length>=resultLimit)) { limited=true; break; }
         try {
             let file, missingTab;
             if (typeof item==="string") {
@@ -351,18 +358,87 @@ async function searchWorkspace(scope, query, matchCase, wholeWord, recursive, fi
             const text = tab ? await searchableTab(tab,!!missingTab) : onDisk.text;
             remaining -= onDisk ? onDisk.original.length : text.length*2;
             if (remaining<0) { limited=true; break; }
-            const found = matches(text,pattern,resultLimit-output.length+1);
+            const found = matches(text,pattern,preview ? replacementLimit-total+1 : resultLimit-output.length+1,
+                preview ? replacement : undefined);
             if (!found.length) continue;
             const token = {id:tab?.id,file,encoding,hash:digest(onDisk ? onDisk.original : text)};
+            const name=tab ? title(tab) : path.basename(file);
+            if (preview) {
+                if (total+found.length>replacementLimit) { limited=true; break; }
+                total+=found.length;
+                targets.push({...token,name,hits:found,encoding:tab?.encoding ?? onDisk.encoding});
+                continue;
+            }
             for (const hit of found) {
                 if (output.length>=resultLimit) { limited=true; break; }
-                output.push({...hit,name:tab ? title(tab) : path.basename(file),file});
+                output.push({...hit,name,file});
                 targets.push({...token,start:hit.start,value:hit.value});
             }
         } catch { skipped++; }
     }
+    if (preview) {
+        if (limited || items.length>fileLimit) throw new Error("Предпросмотр неполный: превышен лимит файлов, текста или 20 000 замен. Сузьте область.");
+        const id=randomUUID();
+        replacementPlan={id,files:targets,value:replacement};
+        return {id,total,skipped,files:targets.map(({name,file,id,hits})=>({name,file,open:!!id,count:hits.length}))};
+    }
     searchHits = targets;
     return {generation:++searchGeneration, hits:output, skipped, limited:limited || items.length>fileLimit};
+}
+
+function replacementDetails(id,index,page) {
+    const file=typeof id==="string" && replacementPlan?.id===id && Number.isSafeInteger(index) && replacementPlan.files[index];
+    if (!file || !Number.isSafeInteger(page) || page<0 || page>=Math.ceil(file.hits.length/20)) {
+        throw new Error("Постройте предпросмотр заново.");
+    }
+    return {hits:file.hits.slice(page*20,page*20+20),value:replacementPlan.value};
+}
+
+async function replaceWorkspace(id,indices) {
+    const plan=replacementPlan;
+    if (typeof id!=="string" || plan?.id!==id || !Array.isArray(indices) || !indices.length || indices.length>plan.files.length ||
+        new Set(indices).size!==indices.length || indices.some(i=>!Number.isSafeInteger(i) || i<0 || i>=plan.files.length)) {
+        throw new Error("Создайте предпросмотр и отметьте файлы для замены.");
+    }
+    const files=indices.map(index=>plan.files[index]);
+    const tabs=files.filter(item=>item.id).length, disk=files.length-tabs;
+    const {response}=await dialog.showMessageBox(win,{type:"warning",message:"Применить замены?",
+        detail:"Замены: "+files.reduce((sum,item)=>sum+item.hits.length,0)+". Вкладок без сохранения: "+tabs+
+            ". Закрытых файлов с немедленной записью: "+disk+".",
+        buttons:["Отмена","Применить"],defaultId:0,cancelId:0,noLink:true});
+    if (response!==1) return null;
+    replacementPlan=undefined;
+    await readWorkspace("workspaceBeginReplacement()");
+    const failed=[];
+    let edited=0,written=0;
+    const changed=()=>new Error("Файл или вкладка изменились после предпросмотра.");
+    for (const item of files) {
+        try {
+            const tab=item.id ? documents.get(item.id) : null;
+            if (item.id && (!tab || (item.file ? !samePath(item.file,tab.file) : tab.file) || tab.encoding!==item.encoding)) throw changed();
+            if (!item.id && (openedFile(item.file) || samePath(hex?.file,item.file))) throw changed();
+            const decoded=tab ? null : await fromDisk(item.file,item.encoding==="windows1251" ? item.encoding : undefined);
+            if (decoded && (!samePath(decoded.file,item.file) || decoded.encoding!==item.encoding)) throw changed();
+            const before=tab ? await searchableTab(tab) : decoded.text;
+            if (digest(decoded ? decoded.original : before)!==item.hash) throw changed();
+            const edit=applyLiteral(before,item.hits,plan.value,textLimit);
+            const updated=before.slice(0,edit.from)+edit.text+before.slice(edit.to);
+            const format=tab ?? decoded;
+            if (!tab && format.eol===null) throw new Error("Смешанные окончания строк: откройте файл для правки во вкладке.");
+            const bytes=encode(updated,format.encoding,format.eol ?? "\n");
+            if (bytes.length>textLimit) throw new Error("После замены файл превысит 4 МБ в исходной кодировке.");
+            if (tab) {
+                const args=[tab.id,before,edit,tab.text,tab.revision,!tab.file || markdownExtensions.includes(path.extname(tab.file).slice(1).toLowerCase())];
+                if (!await readWorkspace("workspaceReplaceTab("+args.map(value=>JSON.stringify(value)).join(",")+")")) throw changed();
+                edited++;
+            } else {
+                if (!samePath(await fs.realpath(item.file),item.file)) throw changed();
+                await replaceFile(item.file,bytes,decoded.original);
+                written++;
+            }
+        } catch (error) { failed.push({name:item.name,file:item.file,message:error.message}); }
+    }
+    return {edited,written,failed};
 }
 
 async function jumpSearch(generation, index) {
@@ -594,6 +670,8 @@ function installIPC() {
         return {...state(),warning};
     }));
     handle("workspace-search", (...args) => fileAction(()=>searchWorkspace(...args)));
+    handle("workspace-replacement-details", (id,index,page)=>replacementDetails(id,index,page));
+    handle("workspace-replace", (id,indices)=>fileAction(()=>replaceWorkspace(id,indices)));
     handle("workspace-jump", (generation,index) => fileAction(()=>jumpSearch(generation,index)));
     handle("projects", async () => ({projects:(await readProjects()).projects}));
     handle("edit-project", (action,id,value) => fileAction(()=>editProjects(action,id,value)));
