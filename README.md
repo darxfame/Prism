@@ -1,5 +1,7 @@
 # Prism
 
+![Prism — Markdown, JSON и SQL. Иллюстрация редактора с исходником и предпросмотром рядом](Docs/prism-hero.jpg)
+
 Редактор Markdown, JSON и SQL для macOS. Версия для Windows поддерживает Markdown и текстовые файлы, но пока не повторяет все возможности macOS.
 
 ## Скачать
