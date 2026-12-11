@@ -5,7 +5,7 @@ function createEditorTools(scope,revealSource) {
     const $ = id => scope.querySelector("[data-ui="+id+"]");
     const gutter = $("gutter"), form = $("find-bar"), query = $("query"), replacement = $("replacement");
     const result = $("find-result");
-    const rectangle = createRectangle(onRectangleClipboard);
+    const rectangle = createRectangle(onRectangleClipboard,deleteRectangle);
     let showNumbers = false;
     let lastText, starts = [];
     function sourceStarts() {
@@ -244,6 +244,27 @@ function createEditorTools(scope,revealSource) {
         } catch (error) { notice(error.message); }
     }
 
+    function deleteRectangle(input,backward) {
+        const block=rectangle.selection(input);
+        if (!block || input!==editor) return;
+        const {original,rows,starts}=block;
+        const wide=block.ranges.some(range=>range.left!==range.right || range.remove);
+        const ranges=wide ? block.ranges : block.ranges.map(range=>{
+            if (range.padding) return backward ? {...range,padding:range.padding-1} : range;
+            const offset=range.at-starts[range.row], row=rows[range.row];
+            const index=offset-Number(backward);
+            const target=index>=0 && index<row.length ? columnGraphemes.segment(row).containing(index) : null;
+            return target ? {...range,at:starts[range.row]+target.index,remove:target.segment.length} : range;
+        });
+        if (ranges.some(range=>range.remove)) {
+            const change=spliceColumnEdits(original,ranges.map(({at,remove})=>({at,remove,text:""})));
+            const expected=original.slice(0,change.from)+change.text+original.slice(change.to);
+            replacePreservingLines(change.from,change.to,change.text);
+            if (input.value!==expected) return;
+        } else if (wide || !backward) return;
+        rectangle.resume(input,{...block,ranges},0);
+    }
+
     function setMarks(marks) {
         if (marks.size>bookmarkLimit) { notice("Лимит: 10 000 закладок в документе."); return; }
         lineBookmarks.set(editor,{marks,text:editor.value,undo:[],redo:[]});
@@ -359,6 +380,12 @@ function createEditorTools(scope,revealSource) {
     }
     function beforeEdit(event) {
         const block=rectangle.selection(editor);
+        if (block && !event.isComposing && event.cancelable &&
+            (event.inputType==="deleteContentBackward" || event.inputType==="deleteContentForward")) {
+            event.preventDefault();
+            deleteRectangle(editor,event.inputType==="deleteContentBackward");
+            return;
+        }
         if (block && event.inputType==="insertText" && event.cancelable && !event.isComposing && event.data) {
             event.preventDefault();
             try {
@@ -435,7 +462,7 @@ function rectangleBoundary(row,goal,trailing,tabWidth) {
     return {column,offset};
 }
 
-function createRectangle(onClipboard) {
+function createRectangle(onClipboard,onDelete) {
     // One overlay per pane, but the live rectangle belongs to the textarea/document.
     const metrics=document.createElement("canvas").getContext("2d");
     const overlay=document.createElement("div");
@@ -547,10 +574,12 @@ function createRectangle(onClipboard) {
         const data=rectangleDocument(input), g=geometry(input);
         let delta=0;
         const ranges=block.ranges.map(range=>{
-            const at=range.at+delta+range.padding+length;
-            delta+=range.padding+length-range.remove;
-            const col=rectangleColumnAt(data.rows[range.row],at-data.starts[range.row],g.tabWidth);
-            return {row:range.row,at,remove:0,left:col,right:col,padding:0};
+            const added=length ? range.padding+length : 0;
+            const padding=length ? 0 : range.padding;
+            const at=range.at+delta+added;
+            delta+=added-range.remove;
+            const col=rectangleColumnAt(data.rows[range.row],at-data.starts[range.row],g.tabWidth)+padding;
+            return {row:range.row,at,remove:0,left:col,right:col,padding};
         });
         const base=ranges.find(range=>range.row===block.anchor.row) ?? ranges[0];
         const tip=ranges.find(range=>range.row===block.end.row) ?? ranges.at(-1);
@@ -613,6 +642,12 @@ function createRectangle(onClipboard) {
             event.preventDefault();
             stop(input);
             extend(input,event.key);
+            return;
+        }
+        if (selection(input) && !event.isComposing && (event.key==="Backspace" || event.key==="Delete")) {
+            event.preventDefault();
+            stop(input);
+            if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) onDelete(input,event.key==="Backspace");
             return;
         }
         if (!selection(input) || ["Alt","Control","Shift","Meta"].includes(event.key) ||
